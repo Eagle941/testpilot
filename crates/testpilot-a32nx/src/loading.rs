@@ -402,7 +402,6 @@ mod tests {
             pressure_altitude: None,
             calibrated_airspeed: None,
             vertical_speed: None,
-            pitch: None,
             roll: None,
         }
     }
@@ -471,7 +470,6 @@ mod tests {
                     pressure_altitude: None,
                     calibrated_airspeed: None,
                     vertical_speed: None,
-                    pitch: None,
                     roll: None,
                 },
                 [14, 18, 20, 20],
@@ -489,7 +487,6 @@ mod tests {
                     pressure_altitude: None,
                     calibrated_airspeed: None,
                     vertical_speed: None,
-                    pitch: None,
                     roll: None,
                 },
                 [32, 42, 47, 47],
@@ -620,7 +617,6 @@ mod tests {
             pressure_altitude: None,
             calibrated_airspeed: None,
             vertical_speed: None,
-            pitch: None,
             roll: None,
         };
         for requested in [
@@ -695,7 +691,6 @@ mod tests {
                 pressure_altitude: None,
                 calibrated_airspeed: None,
                 vertical_speed: None,
-                pitch: None,
                 roll: None,
             },
         ] {

@@ -32,7 +32,9 @@ async fn testpilot(mut gauge: msfs::Gauge) -> Result<(), Box<dyn Error>> {
     // replay cannot restart, and ignore repeated PreKill cleanup requests.
     let mut stopping = false;
 
-    println!("TESTPILOT: waiting for L:REPLAYER_ARMED = 1");
+    println!(
+        "TESTPILOT: filtered altitude ramp and unforced stabilisation enabled; waiting for L:REPLAYER_ARMED = 1"
+    );
     while let Some(event) = gauge.next_event().await {
         match event {
             MSFSEvent::PreUpdate if !stopping => {

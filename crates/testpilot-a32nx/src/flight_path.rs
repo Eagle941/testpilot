@@ -1,9 +1,9 @@
 //! Automatic sidestick feedback after releasing repositioning and manual trim.
+//! Airborne Normal Law operation is an operator precondition.
 //!
 //! Interfaces verified against A32NX ce46d9dbc7a90bd9afddc75d61c64316a6f78d0d:
 //! SimConnectInterface.cpp normalises both axis events by 16384; FlyByWireInterface.cpp
-//! negates them for the ELAC sidestick inputs. FCDC word 1 bits 11/16 indicate
-//! pitch/roll Normal Law. ARINC packing follows Arinc429Utils::toSimVar.
+//! negates them for the ELAC sidestick inputs.
 
 use std::time::Duration;
 
@@ -11,20 +11,15 @@ use testpilot_core::config::InitialisationConfig;
 use testpilot_core::error::InitialisationError;
 use testpilot_core::simulator::SimulatorAdapter;
 
-use crate::airspeed::VERTICAL_SPEED;
 use crate::altitude::ALTITUDE_TOLERANCE;
-use crate::attitude::A32nxAttitude;
-use crate::configuration::{decode_discrete_word, read_native, read_simvar, validate_interface};
-use crate::landing_gear::SIM_ON_GROUND;
+use crate::configuration::validate_interface;
+use crate::orientation::{A32nxPitch, A32nxRoll};
 use crate::ths::{TRIM_POSITION, read_trim_degrees};
 
+/// Vertical-speed readback shared by setup feedback and timeout diagnostics.
+pub(super) const VERTICAL_SPEED: &str = "A:VERTICAL SPEED";
 /// Same sidestick events consumed by the A32NX ELAC input path.
 pub(super) const STICK_EVENTS: [&str; 2] = ["K:AXIS_ELEVATOR_SET", "K:AXIS_AILERONS_SET"];
-/// Physical flight-control law status from the two FCDCs.
-pub(super) const FCDC_VARIABLES: [&str; 2] = [
-    "L:A32NX_FCDC_1_DISCRETE_WORD_1",
-    "L:A32NX_FCDC_2_DISCRETE_WORD_1",
-];
 /// Inclusive vertical-speed tolerance in ft/min.
 pub(super) const VS_TOLERANCE: f64 = 50.0;
 /// Time reserved before the requested altitude for establishing a steady climb/descent.
@@ -41,28 +36,18 @@ const ALTITUDE_CONTROL_BAND: f64 = 5.0;
 /// Flight-path observations and controller history for one stabilisation phase.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct A32nxFlightPath {
-    /// Requested steady climb/descent rate in ft/min.
-    pub(super) target: f64,
-    /// Latest measured vertical speed in ft/min.
-    pub(super) observed: f64,
-    /// Latest bank observation, positive right wing down.
-    pub(super) bank: f64,
     /// Latest stabilizer position in degrees.
     trim: f64,
     /// Measured trim movement in degrees per second; absent on the first sample.
     pub(super) trim_rate: Option<f64>,
-    /// One valid FCDC confirms both Normal Laws.
-    pub(super) normal_law: bool,
     /// Latest normalised nose-up/right-bank sidestick requests.
     sticks: [f64; 2],
     /// Observation timestamp.
     time: Duration,
     /// Start of the unforced verification interval.
     stable_since: Option<Duration>,
-    /// Pressure altitude where natural flight started, for climb/descent tracking.
-    reference_altitude: Option<f64>,
-    /// Timestamp of the pressure-altitude reference.
-    reference_time: Duration,
+    /// Initial natural-flight pressure altitude in feet and its simulator timestamp.
+    reference: Option<(f64, Duration)>,
     /// Latest pressure altitude in feet.
     pub(super) altitude: Option<f64>,
     /// Target altitude was crossed on this update in the demanded direction.
@@ -80,9 +65,7 @@ impl A32nxFlightPath {
                 reason: "vertical speed must be finite",
             });
         }
-        for variable in FCDC_VARIABLES.into_iter().chain([TRIM_POSITION]) {
-            validate_interface(simulator, variable)?;
-        }
+        validate_interface(simulator, TRIM_POSITION)?;
         simulator
             .validate_read(VERTICAL_SPEED, Some("feet/minute"))
             .map_err(InitialisationError::Readback)
@@ -106,34 +89,17 @@ impl A32nxFlightPath {
     pub(super) fn prepare(
         simulator: &mut dyn SimulatorAdapter,
         targets: InitialisationConfig,
-        attitude: &A32nxAttitude,
-        vertical_speed: Option<f64>,
+        (pitch, bank): (&A32nxPitch, &A32nxRoll),
+        observed: f64,
         altitude: Option<f64>,
         now: Duration,
         previous: Option<Self>,
     ) -> Result<Self, InitialisationError> {
         let target = targets.vertical_speed.unwrap_or(0.0);
-        let observed = match vertical_speed {
-            Some(value) => value,
-            None => read_simvar(simulator, VERTICAL_SPEED, "feet/minute")?,
-        };
-        let (bank, pitch_rate, roll_rate) = attitude.flight_path_observation()?;
+        let pitch_rate = pitch.rate;
+        let roll_rate = bank.rate;
+        let bank = bank.observed;
         let trim = read_trim_degrees(simulator)?;
-        let mut normal_law = false;
-        for variable in FCDC_VARIABLES {
-            if let Some(word) = decode_discrete_word(variable, read_native(simulator, variable)?)? {
-                normal_law |= word & ((1 << 10) | (1 << 15)) == ((1 << 10) | (1 << 15));
-            }
-        }
-        let ground = read_simvar(simulator, SIM_ON_GROUND, "bool")?;
-        if ground != 0.0 && ground != 1.0 {
-            return Err(InitialisationError::InvalidReadback {
-                variable: SIM_ON_GROUND,
-                value: ground,
-                reason: "ground state must be exactly 0 or 1",
-            });
-        }
-        normal_law &= ground == 0.0;
         let elapsed = previous.map_or(Ok(Duration::ZERO), |previous| {
             now.checked_sub(previous.time)
                 .ok_or(InitialisationError::ClockMovedBackwards {
@@ -141,15 +107,15 @@ impl A32nxFlightPath {
                     current: now,
                 })
         })?;
-        let reference_altitude = previous.and_then(|p| p.reference_altitude).or(altitude);
-        let reference_time = previous.map_or(now, |p| p.reference_time);
-        let reference = if target == 0.0 {
+        let reference = previous
+            .and_then(|p| p.reference)
+            .or_else(|| altitude.map(|height| (height, now)));
+        let reference_altitude = if target == 0.0 {
             targets.pressure_altitude
         } else {
-            reference_altitude
-                .map(|height| height + target * (now - reference_time).as_secs_f64() / 60.0)
+            reference.map(|(height, time)| height + target * (now - time).as_secs_f64() / 60.0)
         };
-        let path_error = reference
+        let path_error = reference_altitude
             .zip(altitude)
             .map_or(0.0, |(reference, altitude)| reference - altitude);
         let demanded_vs = target + (path_error * 6.0).clamp(-500.0, 500.0);
@@ -166,7 +132,7 @@ impl A32nxFlightPath {
             && path_error.abs() <= ALTITUDE_TOLERANCE
             && bank_error.abs() <= 0.5;
         let needs_correction = !near_path || path_error.abs() > ALTITUDE_CONTROL_BAND;
-        let desired = if normal_law && needs_correction {
+        let desired = if needs_correction {
             [
                 ((demanded_vs - observed) * 0.00008 - pitch_rate * 0.04)
                     .clamp(-MAX_STICK, MAX_STICK),
@@ -176,19 +142,14 @@ impl A32nxFlightPath {
             [0.0; 2]
         };
         let old_sticks = previous.map_or([0.0; 2], |p| p.sticks);
-        let sticks = if !normal_law {
-            [0.0; 2]
-        } else {
-            std::array::from_fn(|i| {
-                old_sticks[i]
-                    + (desired[i] - old_sticks[i]).clamp(
-                        -STICK_RATE * elapsed.as_secs_f64(),
-                        STICK_RATE * elapsed.as_secs_f64(),
-                    )
-            })
-        };
-        let steady = normal_law
-            && near_path
+        let sticks: [f64; 2] = std::array::from_fn(|i| {
+            old_sticks[i]
+                + (desired[i] - old_sticks[i]).clamp(
+                    -STICK_RATE * elapsed.as_secs_f64(),
+                    STICK_RATE * elapsed.as_secs_f64(),
+                )
+        });
+        let steady = near_path
             && sticks.iter().all(|v| v.abs() <= 0.005)
             && trim_rate.is_some_and(|rate| rate.abs() <= 0.02);
         let stable_since = if steady {
@@ -203,18 +164,22 @@ impl A32nxFlightPath {
             .is_some_and(|((goal, old), current)| {
                 (old - goal) * target < 0.0 && (current - goal) * target >= 0.0
             });
+        if previous.is_none_or(|previous| now.as_secs() != previous.time.as_secs()) {
+            println!(
+                "TESTPILOT: flight path t={:.6} s altitude={altitude:?} ft vertical_speed={observed:+.1} ft/min demanded_vs={demanded_vs:+.1} ft/min pitch={:.3} deg pitch_rate={pitch_rate:+.3} deg/s bank={bank:.3} deg sticks=({:+.4},{:+.4}) trim={trim:+.3} deg trim_rate={trim_rate:?} deg/s",
+                now.as_secs_f64(),
+                pitch.observed,
+                sticks[0],
+                sticks[1],
+            );
+        }
         Ok(Self {
-            target,
-            observed,
-            bank,
             trim,
             trim_rate,
-            normal_law,
             sticks,
             time: now,
             stable_since,
-            reference_altitude,
-            reference_time,
+            reference,
             altitude,
             crossed_altitude,
         })
@@ -247,11 +212,11 @@ impl A32nxFlightPath {
     }
 
     /// Detects an altitude crossing that cannot be accepted after the current update.
-    pub(super) fn missed_altitude(&self, target: f64) -> bool {
-        self.target != 0.0
+    pub(super) fn missed_altitude(&self, target: f64, vertical_speed: f64) -> bool {
+        vertical_speed != 0.0
             && !self.crossed_altitude
             && self.altitude.is_some_and(|current| {
-                (current - target) * self.target.signum() > ALTITUDE_TOLERANCE
+                (current - target) * vertical_speed.signum() > ALTITUDE_TOLERANCE
             })
     }
 }

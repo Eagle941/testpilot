@@ -14,7 +14,6 @@ landing_gear = "down"
 pressure_altitude = 10000.0
 calibrated_airspeed = 250.0
 vertical_speed = 0.0
-pitch = 3.0
 roll = 0.0
 ```
 
@@ -31,14 +30,15 @@ roll = 0.0
 | `pressure_altitude` | Pressure altitude at playback start, ft | Strictly positive |
 | `calibrated_airspeed` | Calibrated airspeed, kt | Strictly positive |
 | `vertical_speed` | Vertical speed, ft/min, positive climb | Any finite value; defaults to 0 for flight setup |
-| `pitch` | Initial pitch, degrees, positive nose up | −90 to 90 |
 | `roll` | Roll, degrees, positive right wing down | −180 to 180 |
 
 All numeric values must be finite; bounds are inclusive. Supply `zfw`, `gw` and
 `gwcg` together or omit all three. Other fields are independently optional.
-Altitude, airspeed or vertical-speed setup defaults omitted pitch/roll to 0 degrees.
-Pitch and THS are reposition seeds during flight setup; roll remains a bank target.
-Otherwise omitted axes receive no commands. Unknown fields and invalid values are rejected.
+Altitude, airspeed or vertical-speed setup seeds pitch at 0 degrees and defaults
+omitted roll to 0 degrees. Pitch is not configurable; natural climb/descent pitch
+is established by vertical-speed feedback after repositioning. THS is a reposition
+seed during flight setup; roll remains a bank target. Otherwise omitted axes
+receive no commands. Unknown fields, including `pitch`, and invalid values are rejected.
 An empty table behaves as an omitted section.
 
 ## Setup behaviour
@@ -48,12 +48,13 @@ fail. It waits for all configured groups to be ready before playback. The deadli
 includes planned altitude/speed travel and a settling allowance, measured from
 arming. Timeout errors list the parameters still pending.
 
-Altitude and speed approach their targets gradually. Once the ramps finish, direct
-altitude, attitude, angular-rate, IAS and trim writes stop. Automatic sidestick and
-thrust feedback establish the requested vertical speed, bank and airspeed while
-the flight controls trim naturally. Playback requires three seconds of stability
-with Normal Law, settled trim and nearly neutral stick. Setup commands stop before
-playback; flight conditions are not held during playback.
+Altitude and speed approach their targets gradually, easing into the final altitude.
+Once the ramps finish, direct altitude, attitude, angular-rate, IAS and trim writes
+stop before natural-flight stabilisation. Automatic sidestick and thrust feedback
+establish the requested flight conditions while the flight controls trim naturally.
+Playback requires three seconds of unforced stability with settled trim and nearly
+neutral stick. Setup commands stop before playback; flight conditions are not held
+during playback.
 
 A climb/descent with a playback altitude starts 60 seconds of vertical travel
 before that altitude; the lead-in altitude must remain positive. Playback waits
@@ -74,7 +75,8 @@ Gear-down targets above 280 kt are rejected. See the
 ## Prerequisites and validation
 
 Provide electrical/hydraulic power, running engines and the required autopilot
-setup. Initialisation supplies sidestick and thrust commands automatically; avoid
+setup. Flight-path stabilisation assumes the aircraft is airborne in Normal Law.
+Initialisation supplies sidestick and thrust commands automatically; avoid
 competing hardware or cockpit axis inputs. Speed setup uses the standard A32NX
 idle mapping; custom idle calibrations are unsupported. Autopilot modes and
 autothrust state are neither checked nor changed.

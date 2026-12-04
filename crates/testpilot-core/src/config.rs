@@ -66,8 +66,6 @@ pub struct InitialisationConfig {
     pub calibrated_airspeed: Option<f64>,
     /// Optional vertical speed in ft/min, positive climb; flight setup defaults to zero.
     pub vertical_speed: Option<f64>,
-    /// Optional pitch in degrees, positive nose up, from -90 to 90 inclusive.
-    pub pitch: Option<f64>,
     /// Optional roll in degrees, positive right wing down, from -180 to 180 inclusive.
     pub roll: Option<f64>,
 }
@@ -87,7 +85,6 @@ impl InitialisationConfig {
             || self.pressure_altitude.is_some()
             || self.calibrated_airspeed.is_some()
             || self.vertical_speed.is_some()
-            || self.pitch.is_some()
             || self.roll.is_some()
     }
 
@@ -161,25 +158,14 @@ impl InitialisationConfig {
                 });
             }
         }
-        for (field, target, maximum, reason) in [
-            (
-                "pitch",
-                self.pitch,
-                90.0,
-                "must be finite and between -90 and 90 degrees inclusive",
-            ),
-            (
-                "roll",
-                self.roll,
-                180.0,
-                "must be finite and between -180 and 180 degrees inclusive",
-            ),
-        ] {
-            if target
-                .is_some_and(|value| !value.is_finite() || !(-maximum..=maximum).contains(&value))
-            {
-                return Err(ConfigError::InvalidInitialisation { field, reason });
-            }
+        if self
+            .roll
+            .is_some_and(|value| !value.is_finite() || !(-180.0..=180.0).contains(&value))
+        {
+            return Err(ConfigError::InvalidInitialisation {
+                field: "roll",
+                reason: "must be finite and between -180 and 180 degrees inclusive",
+            });
         }
         Ok(())
     }
@@ -222,7 +208,6 @@ impl Config {
                     "pressure_altitude",
                     "calibrated_airspeed",
                     "vertical_speed",
-                    "pitch",
                     "roll",
                 ],
             )?;
@@ -596,52 +581,51 @@ mod tests {
     }
 
     #[test]
-    fn pitch_and_roll_are_independent_signed_degree_targets() {
+    fn roll_is_an_optional_signed_degree_target() {
         let parse =
             |body: &str| Config::new(&format!("{VALID_CONFIG}\n[initialisation]\n{body}\n"));
-        for (field, limit) in [("pitch", 90.0), ("roll", 180.0)] {
-            for value in [-limit, -3.5, 0.0, 3.5, limit] {
-                let targets = parse(&format!("{field} = {value}"))
-                    .unwrap()
-                    .initialisation
-                    .unwrap();
-                assert_eq!(
-                    if field == "pitch" {
-                        targets.pitch
-                    } else {
-                        targets.roll
-                    },
-                    Some(value)
-                );
-                assert!(targets.has_targets());
-                assert_eq!(targets.pressure_altitude, None);
-                assert_ne!(targets.pitch.is_some(), targets.roll.is_some());
-            }
-            for value in [
-                "nan".to_owned(),
-                "inf".to_owned(),
-                "-inf".to_owned(),
-                (limit + 0.001).to_string(),
-                (-limit - 0.001).to_string(),
-            ] {
-                assert!(matches!(parse(&format!("{field} = {value}")),
-                    Err(ConfigError::InvalidInitialisation { field: actual, .. }) if actual == field));
-            }
-            for value in ["'3'", "true", "[]"] {
-                assert!(parse(&format!("{field} = {value}")).is_err());
-            }
+        for value in [-180.0, -3.5, 0.0, 3.5, 180.0] {
+            let targets = parse(&format!("roll = {value}"))
+                .unwrap()
+                .initialisation
+                .unwrap();
+            assert_eq!(targets.roll, Some(value));
+            assert!(targets.has_targets());
+            assert!(!targets.has_flight_conditions());
         }
-        let targets = parse("pressure_altitude = 10000\npitch = 3.5\nroll = -15")
+        for value in ["nan", "inf", "-inf", "180.001", "-180.001"] {
+            assert!(matches!(
+                parse(&format!("roll = {value}")),
+                Err(ConfigError::InvalidInitialisation { field: "roll", .. })
+            ));
+        }
+        for value in ["'3'", "true", "[]"] {
+            assert!(parse(&format!("roll = {value}")).is_err());
+        }
+        let targets = parse("pressure_altitude = 10000\nroll = -15")
             .unwrap()
             .initialisation
             .unwrap();
-        assert_eq!(targets.pitch, Some(3.5));
         assert_eq!(targets.roll, Some(-15.0));
-        let targets = parse("pressure_altitude = 10000")
-            .unwrap()
-            .initialisation
-            .unwrap();
-        assert_eq!((targets.pitch, targets.roll), (None, None));
+        assert_eq!(
+            parse("pressure_altitude = 10000")
+                .unwrap()
+                .initialisation
+                .unwrap()
+                .roll,
+            None
+        );
+    }
+
+    #[test]
+    fn pitch_is_rejected_as_an_unknown_initialisation_field() {
+        for body in ["pitch = 0.0", "pressure_altitude = 10000\npitch = 3.5"] {
+            assert!(
+                matches!(Config::new(&format!("{VALID_CONFIG}\n[initialisation]\n{body}\n")),
+                Err(ConfigError::UnexpectedField { section, field })
+                    if section == "initialisation" && field == "pitch")
+            );
+        }
     }
 
     #[test]
@@ -799,7 +783,6 @@ mod tests {
                 pressure_altitude: None,
                 calibrated_airspeed: None,
                 vertical_speed: None,
-                pitch: None,
                 roll: None,
             })
         );

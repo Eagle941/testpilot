@@ -77,7 +77,6 @@ impl Initialisation {
                         "calibrated_airspeed",
                         self.pending.calibrated_airspeed.is_some(),
                     ),
-                    ("pitch", self.pending.pitch.is_some()),
                     ("vertical_speed", self.pending.vertical_speed.is_some()),
                     ("roll", self.pending.roll.is_some()),
                 ]
@@ -105,7 +104,6 @@ mod tests {
         pressure_altitude: None,
         calibrated_airspeed: None,
         vertical_speed: None,
-        pitch: None,
         roll: None,
     };
 
@@ -148,15 +146,14 @@ mod tests {
     }
 
     #[test]
-    fn timeout_lists_explicit_pitch_and_roll_targets() {
+    fn timeout_lists_explicit_roll_target() {
         let targets = InitialisationConfig {
-            pitch: Some(3.0),
             roll: Some(-15.0),
             ..InitialisationConfig::default()
         };
         let mut gate = Initialisation::new(targets, Duration::ZERO);
         assert!(matches!(gate.timed_out(Duration::from_secs(60)),
-            Err(InitialisationError::Timeout { pending, .. }) if pending == ["pitch", "roll"]));
+            Err(InitialisationError::Timeout { pending, .. }) if pending == ["roll"]));
     }
 
     #[test]

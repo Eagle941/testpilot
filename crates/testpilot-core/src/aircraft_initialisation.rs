@@ -104,13 +104,6 @@ pub trait AircraftInitialiser {
         target: Option<f64>,
     ) -> Result<bool, InitialisationError>;
 
-    /// Checks the pre-submission pitch observation; omitted targets are ready.
-    fn check_pitch(
-        &self,
-        simulator: &mut dyn SimulatorAdapter,
-        target: Option<f64>,
-    ) -> Result<bool, InitialisationError>;
-
     /// Checks an explicit vertical-speed target; aircraft implementations supply its feedback.
     fn check_vertical_speed(
         &self,
@@ -159,7 +152,6 @@ pub trait AircraftInitialiser {
             self.check_pressure_altitude(simulator, targets.pressure_altitude)?;
         let calibrated_airspeed =
             self.check_calibrated_airspeed(simulator, targets.calibrated_airspeed)?;
-        let pitch = self.check_pitch(simulator, targets.pitch)?;
         let vertical_speed = self.check_vertical_speed(simulator, targets.vertical_speed)?;
         let roll = self.check_roll(simulator, targets.roll)?;
         Ok(InitialisationConfig {
@@ -172,7 +164,6 @@ pub trait AircraftInitialiser {
             pressure_altitude: targets.pressure_altitude.filter(|_| !pressure_altitude),
             calibrated_airspeed: targets.calibrated_airspeed.filter(|_| !calibrated_airspeed),
             vertical_speed: targets.vertical_speed.filter(|_| !vertical_speed),
-            pitch: targets.pitch.filter(|_| !pitch),
             roll: targets.roll.filter(|_| !roll),
         })
     }
@@ -196,13 +187,12 @@ pub(crate) mod tests {
         LandingGear(Option<LandingGear>),
         PressureAltitude(Option<f64>),
         CalibratedAirspeed(Option<f64>),
-        Pitch(Option<f64>),
         Roll(Option<f64>),
     }
 
     #[derive(Debug, Clone, PartialEq)]
     pub(crate) struct FakeAircraftInitialiser {
-        pub(crate) outcomes: [Result<bool, InitialisationError>; 10],
+        pub(crate) outcomes: [Result<bool, InitialisationError>; 9],
         pub(crate) calls: RefCell<Vec<Check>>,
     }
 
@@ -309,20 +299,12 @@ pub(crate) mod tests {
             self.check(7, Check::CalibratedAirspeed(target), target.is_some())
         }
 
-        fn check_pitch(
-            &self,
-            _: &mut dyn SimulatorAdapter,
-            target: Option<f64>,
-        ) -> Result<bool, InitialisationError> {
-            self.check(8, Check::Pitch(target), target.is_some())
-        }
-
         fn check_roll(
             &self,
             _: &mut dyn SimulatorAdapter,
             target: Option<f64>,
         ) -> Result<bool, InitialisationError> {
-            self.check(9, Check::Roll(target), target.is_some())
+            self.check(8, Check::Roll(target), target.is_some())
         }
     }
 
@@ -364,7 +346,6 @@ pub(crate) mod tests {
         pressure_altitude: Some(10000.0),
         calibrated_airspeed: Some(250.0),
         vertical_speed: None,
-        pitch: Some(3.0),
         roll: Some(0.0),
     };
 
@@ -384,7 +365,6 @@ pub(crate) mod tests {
                 Check::LandingGear(TARGETS.landing_gear),
                 Check::PressureAltitude(TARGETS.pressure_altitude),
                 Check::CalibratedAirspeed(TARGETS.calibrated_airspeed),
-                Check::Pitch(TARGETS.pitch),
                 Check::Roll(TARGETS.roll),
             ]
         );
@@ -424,7 +404,6 @@ pub(crate) mod tests {
                 Check::LandingGear(None),
                 Check::PressureAltitude(None),
                 Check::CalibratedAirspeed(None),
-                Check::Pitch(None),
                 Check::Roll(None),
             ]
         );

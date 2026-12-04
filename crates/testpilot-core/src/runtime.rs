@@ -571,7 +571,7 @@ unit = "radians"
     #[derive(Debug, Clone, Default, PartialEq)]
     struct FakeAircraftInitialiser {
         readiness_reads: VecDeque<Result<(), InitialisationError>>,
-        readiness_frames: VecDeque<[Result<bool, InitialisationError>; 10]>,
+        readiness_frames: VecDeque<[Result<bool, InitialisationError>; 9]>,
         readiness: Readiness,
         fail_initialisation: bool,
         unsupported: bool,
@@ -708,14 +708,6 @@ unit = "radians"
                 .borrow()
                 .readiness
                 .check_calibrated_airspeed(simulator, target)
-        }
-
-        fn check_pitch(
-            &self,
-            simulator: &mut dyn SimulatorAdapter,
-            target: Option<f64>,
-        ) -> Result<bool, InitialisationError> {
-            self.state.borrow().readiness.check_pitch(simulator, target)
         }
 
         fn check_roll(
@@ -954,7 +946,7 @@ unit = "radians"
             .unwrap_or_else(|error| panic!("invalid test duration: {error}"))
     }
 
-    fn waiting_for(index: usize) -> [Result<bool, InitialisationError>; 10] {
+    fn waiting_for(index: usize) -> [Result<bool, InitialisationError>; 9] {
         std::array::from_fn(|check| Ok(check != index))
     }
 
@@ -1108,7 +1100,6 @@ unit = "radians"
                     pressure_altitude: None,
                     calibrated_airspeed: None,
                     vertical_speed: None,
-                    pitch: None,
                     roll: None,
                 }))
         );
@@ -1354,7 +1345,7 @@ unit = "radians"
         assert!(matches!(runtime.state, RunState::Initialising(_)));
         runtime.pre_update().unwrap();
         assert!(matches!(runtime.state, RunState::Running(_)));
-        assert_eq!(initialiser.borrow().readiness.calls.borrow().len(), 13);
+        assert_eq!(initialiser.borrow().readiness.calls.borrow().len(), 12);
         runtime.pre_update().unwrap();
         runtime.stop().unwrap();
         assert!(fixture.telemetry_contents().ends_with("\n0,0\n"));

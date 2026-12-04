@@ -16,15 +16,13 @@ use crate::throttle::A32nxThrottles;
 
 /// MSFS indicated airspeed used as computed CAS by the A32NX ADR.
 pub(super) const CALIBRATED_AIRSPEED: &str = "A:AIRSPEED INDICATED";
-/// Vertical-speed readback shared with flight-path feedback and timeout diagnostics.
-pub(super) const VERTICAL_SPEED: &str = "A:VERTICAL SPEED";
 
-/// Existing inclusive speed acceptance tolerance in knots.
+/// Inclusive speed acceptance tolerance in knots.
 pub(super) const SPEED_TOLERANCE: f64 = 1.0;
 /// Maximum accepted pre-correction or unforced speed drift, in knots per second.
 const DRIFT_TOLERANCE: f64 = 0.1;
-/// Observation interval during the commanded IAS ramp.
-const OBSERVATION_DURATION: Duration = Duration::from_millis(500);
+/// Refresh the idle lever seed while the aircraft computers are inhibited.
+const IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 /// Average small readback oscillations without delaying recovery for two seconds.
 const STABILISING_OBSERVATION_DURATION: Duration = Duration::from_secs(1);
 /// Discard delayed setter readback before capturing a new drift baseline.
@@ -46,42 +44,49 @@ const AIRSPEED_RATE: f64 = 5.0;
 /// Intermediate IAS ceiling while configured landing gear is not yet ready.
 pub(super) const GEAR_TRANSIT_SPEED: f64 = 200.0;
 
-/// Per-run airspeed target, actuator demand and bounded feedback history.
+/// State owned only by the active airspeed setup phase.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct A32nxCalibratedAirspeed {
-    /// Strictly positive finite demand in knots.
-    target: f64,
-    /// Latest pre-write vertical speed, shared with flight-path feedback.
-    pub(super) vertical_speed: f64,
-    /// Intermediate IAS setpoint, starting at the initial observed speed.
-    ramped_target: f64,
-    /// Timestamp of the preceding setpoint update, independent of drift sampling.
-    ramp_time: Duration,
-    /// The IAS setpoint has reached its final target, allowing release once altitude is ready.
-    ramp_finished: bool,
-    /// Feedback is enabled only after the coordinator releases the aircraft computers.
-    stabilising: bool,
-    /// Simulator timestamp at the start of the current unforced observation interval.
-    time: Duration,
-    /// Timestamp of the latest IAS correction, including its readback settling interval.
-    corrected_at: Duration,
-    /// Actual baseline; absent until a later simulator update observes an IAS correction.
-    reference_speed: Option<f64>,
-    /// IAS setter demand, corrected from actual readback independently of throttle feedback.
-    demanded: f64,
-    /// Common raw demand for both throttle axes.
-    throttles: A32nxThrottles,
-    /// Most recent complete unforced drift sample, for verification diagnostics.
-    last_drift: Option<f64>,
-    /// Beginning of the current stable interval with IAS writes stopped.
-    stable_since: Option<Duration>,
-    /// Only a complete observation interval may advance the lever commands.
-    write_throttles: bool,
-    /// Whether this update should command IAS while the computers remain inhibited.
-    write_airspeed: bool,
+enum AirspeedPhase {
+    /// IAS corrections while the aircraft computers are inhibited.
+    Repositioning {
+        /// Intermediate IAS setpoint, starting at the initial observed speed.
+        ramped_target: f64,
+        /// IAS setter demand corrected from actual readback.
+        demanded: f64,
+        /// The final IAS ramp setpoint has been prepared for submission.
+        finished: bool,
+    },
+    /// Throttle-only feedback after release; IAS writes cannot resume.
+    Stabilising {
+        /// Beginning of the current stable interval with fixed levers.
+        stable_since: Option<Duration>,
+    },
 }
 
-impl A32nxCalibratedAirspeed {
+/// Per-run airspeed setup with bounded observation history and prepared commands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct A32nxAirspeed {
+    /// Strictly positive finite demand in knots.
+    target: f64,
+    /// Latest update timestamp, independent of drift sampling.
+    updated_at: Duration,
+    /// Phase-specific ramp or verification state.
+    phase: AirspeedPhase,
+    /// Latest idle refresh, or beginning of the natural-flight settling/observation interval.
+    sampled_at: Duration,
+    /// Baseline absent until delayed setter readback has settled.
+    reference_speed: Option<f64>,
+    /// Latest complete unforced drift sample for diagnostics.
+    last_drift: Option<f64>,
+    /// Common raw demand for both throttle axes.
+    throttles: A32nxThrottles,
+    /// IAS command prepared for this update, absent after release.
+    airspeed_command: Option<f64>,
+    /// Submit the idle seed/refresh or the latest complete natural-flight correction.
+    write_throttles: bool,
+}
+
+impl A32nxAirspeed {
     /// Validates the demand and captures readback before issuing any command.
     pub(super) fn prepare(
         simulator: &mut dyn SimulatorAdapter,
@@ -99,227 +104,216 @@ impl A32nxCalibratedAirspeed {
                 reason: "airspeed must be non-negative",
             });
         }
-        let vertical_speed = read_simvar(simulator, VERTICAL_SPEED, "feet/minute")?;
         let goal = if gear_pending {
             target.min(GEAR_TRANSIT_SPEED)
         } else {
             target
         };
-        if let Some(mut control) = previous.filter(|control| control.target == target) {
-            control.vertical_speed = vertical_speed;
-            if now < control.ramp_time {
-                return Err(InitialisationError::ClockMovedBackwards {
-                    previous: control.ramp_time,
-                    current: now,
-                });
-            }
-            if !control.ramp_finished {
-                control.ramped_target = ramp_towards(
-                    control.ramped_target,
-                    goal,
-                    AIRSPEED_RATE * (now - control.ramp_time).as_secs_f64(),
-                );
-            }
-            control.ramp_time = now;
-            let ramp_complete = goal == target && control.ramped_target == target;
-            control.advance(observed, now, ramp_complete)?;
-            return Ok(control);
+        let Some(mut control) = previous.filter(|control| control.target == target) else {
+            return Ok(Self {
+                target,
+                updated_at: now,
+                phase: AirspeedPhase::Repositioning {
+                    ramped_target: observed,
+                    demanded: observed,
+                    finished: goal == target && observed == target,
+                },
+                sampled_at: now,
+                reference_speed: None,
+                last_drift: None,
+                throttles: A32nxThrottles::new(),
+                airspeed_command: Some(observed),
+                write_throttles: true,
+            });
+        };
+        let elapsed = now.checked_sub(control.updated_at).ok_or(
+            InitialisationError::ClockMovedBackwards {
+                previous: control.updated_at,
+                current: now,
+            },
+        )?;
+        if let AirspeedPhase::Repositioning {
+            ramped_target,
+            finished: false,
+            ..
+        } = &mut control.phase
+        {
+            *ramped_target =
+                ramp_towards(*ramped_target, goal, AIRSPEED_RATE * elapsed.as_secs_f64());
         }
-        Ok(Self {
-            target,
-            vertical_speed,
-            ramped_target: observed,
-            ramp_time: now,
-            ramp_finished: goal == target && observed == target,
-            stabilising: false,
-            time: now,
-            corrected_at: now,
-            reference_speed: None,
-            demanded: observed,
-            throttles: A32nxThrottles::new(),
-            last_drift: None,
-            stable_since: None,
-            write_throttles: true,
-            write_airspeed: true,
-        })
+        control.updated_at = now;
+        control.airspeed_command = None;
+        control.write_throttles = false;
+        control.advance(observed, now, elapsed, goal == target)?;
+        Ok(control)
     }
 
-    /// Advances feedback once using elapsed simulator time and pre-write observations.
+    /// Prepares each IAS ramp step, or samples natural drift after settling.
     fn advance(
         &mut self,
         observed: f64,
         now: Duration,
-        ramp_complete: bool,
+        frame_elapsed: Duration,
+        final_goal: bool,
     ) -> Result<(), InitialisationError> {
-        let elapsed = now - self.time;
-        self.write_throttles = false;
-        self.write_airspeed = false;
-        let Some(reference_speed) = self.reference_speed else {
-            // Initial readback may echo the command before physics applies it.
-            // Wait for it to settle, then start a separate observation interval.
+        if let AirspeedPhase::Repositioning {
+            ramped_target,
+            demanded,
+            finished,
+        } = &mut self.phase
+        {
+            if frame_elapsed.is_zero() {
+                return Ok(());
+            }
+            let previous_demand = *demanded;
+            let maximum_change = AIRSPEED_RATE * frame_elapsed.as_secs_f64();
+            let correction = previous_demand
+                + (*ramped_target - observed).clamp(-maximum_change, maximum_change);
+            if !correction.is_finite() || correction < 0.0 {
+                return Err(InitialisationError::InvalidAirspeedCorrection {
+                    previous_demand,
+                    observed,
+                    target: *ramped_target,
+                    value: correction,
+                });
+            }
+            *demanded = correction;
+            *finished |= final_goal && *ramped_target == self.target;
+            self.airspeed_command = Some(correction);
+            if now - self.sampled_at >= IDLE_REFRESH_INTERVAL {
+                self.write_throttles = true;
+                self.sampled_at = now;
+            }
+            if now.as_secs() != (now - frame_elapsed).as_secs() {
+                println!(
+                    "TESTPILOT: IAS ramp t={:.6} s dt={:.6} s observed={observed:.4} kt command={correction:.4} kt command_step={:+.4} kt",
+                    now.as_secs_f64(),
+                    frame_elapsed.as_secs_f64(),
+                    correction - previous_demand,
+                );
+            }
+            return Ok(());
+        }
+        let elapsed = now - self.sampled_at;
+        let Some(reference) = self.reference_speed else {
+            // Setter echo is not a physical observation. Establish a fresh baseline later.
             if elapsed >= SETTLING_DURATION {
                 self.reference_speed = Some(observed);
-                // Feedback integrates only the interval with a valid baseline.
-                self.time = now;
+                self.sampled_at = now;
             }
             return Ok(());
         };
-        if elapsed < self.observation_duration() {
-            // Check speed on every frame, but measure drift only over complete
-            // observation intervals. Short frames amplify small readback steps
-            // and can otherwise keep resetting a genuinely stable speed window.
-            if observed < self.target - SPEED_TOLERANCE || observed > self.target + SPEED_TOLERANCE
-            {
+        let within_speed =
+            observed >= self.target - SPEED_TOLERANCE && observed <= self.target + SPEED_TOLERANCE;
+        if elapsed < STABILISING_OBSERVATION_DURATION {
+            // Check every frame; short intervals amplify small steps in drift readback.
+            if !within_speed {
                 self.invalidate_stability();
             }
             return Ok(());
         }
-        self.write_throttles = true;
         let seconds = elapsed.as_secs_f64();
-        let correction_age = (now - self.corrected_at).as_secs_f64();
-        let drift = (observed - reference_speed) / seconds;
-        self.last_drift = Some(drift);
-        let stable_speed = self.stable_sample(observed);
-        let speed_error = self.target - observed;
-        let desired_drift = (speed_error / SPEED_RECOVERY_SECONDS)
-            .clamp(-MAX_RECOVERY_ACCELERATION, MAX_RECOVERY_ACCELERATION);
-        let acceleration_error = desired_drift - drift;
-        let throttle_rate = if acceleration_error < 0.0
-            && (speed_error.abs() > 2.0 * SPEED_TOLERANCE || drift > 2.0 * DRIFT_TOLERANCE)
-        {
-            // Reduce promptly as recovery acceleration falls, including near target.
-            THROTTLE_RATE
-        } else if speed_error > 2.0 * SPEED_TOLERANCE {
-            THROTTLE_INCREASE_RATE
-        } else {
-            // Deceleration while overspeed is already moving in the right direction.
-            // A large increase here reverses the engine response before it can settle.
-            FINE_THROTTLE_RATE
-        };
-        // Inhibited computers cannot respond to thrust commands. Keep the idle
-        // seed until release, rather than integrating artificial reposition drift.
-        let increment = if !self.stabilising || stable_speed {
-            0.0
-        } else {
-            acceleration_error.clamp(-1.0, 1.0) * throttle_rate * seconds
-        };
-        let fixed_levers = self.throttles.adjust(increment);
-        if stable_speed && fixed_levers {
-            self.stable_since.get_or_insert(now);
-        } else {
-            self.invalidate_stability();
-        }
-        self.write_airspeed = !self.stabilising;
-        if self.write_airspeed {
-            let maximum_change = AIRSPEED_RATE * correction_age;
-            let demanded = self.demanded
-                + (self.ramped_target - observed).clamp(-maximum_change, maximum_change);
-            if !demanded.is_finite() || demanded < 0.0 {
-                return Err(InitialisationError::InvalidAirspeedCorrection {
-                    previous_demand: self.demanded,
-                    observed,
-                    target: self.ramped_target,
-                    value: demanded,
-                });
+        let drift = (observed - reference) / seconds;
+        self.write_throttles = true;
+        if let AirspeedPhase::Stabilising { stable_since } = &mut self.phase {
+            let stable = within_speed && drift.abs() <= DRIFT_TOLERANCE;
+            let increment = if stable {
+                0.0
+            } else {
+                throttle_increment(self.target - observed, drift, seconds)
+            };
+            let fixed_levers = self.throttles.adjust(increment);
+            if stable && fixed_levers {
+                stable_since.get_or_insert(now);
+            } else {
+                *stable_since = None;
             }
-            self.demanded = demanded;
         }
-        // Reaching the speed target permits release, but altitude may still be travelling.
-        // Keep commanding IAS until release: inhibited computers cannot provide thrust feedback.
-        // The temporary gear-transit goal must not permit early release.
-        self.ramp_finished |= ramp_complete;
-        self.time = now;
-        if self.write_airspeed {
-            self.corrected_at = now;
-            self.last_drift = None;
-        }
-        self.reference_speed = if self.write_airspeed {
-            None
-        } else {
-            Some(observed)
-        };
+        self.reference_speed = Some(observed);
+        self.last_drift = Some(drift);
+        self.sampled_at = now;
+        println!(
+            "TESTPILOT: IAS settling t={:.6} s observed={observed:.4} kt target={:.4} kt drift={drift:+.4} kt/s throttles={:?}",
+            now.as_secs_f64(),
+            self.target,
+            self.throttles,
+        );
         Ok(())
     }
 
-    /// Checks inclusive speed/drift bounds over a complete observation interval.
-    fn stable_sample(&self, observed: f64) -> bool {
-        self.stabilising
-            && self.ramp_finished
-            && observed >= self.target - SPEED_TOLERANCE
-            && observed <= self.target + SPEED_TOLERANCE
-            && self
-                .last_drift
-                .is_some_and(|drift| drift.abs() <= DRIFT_TOLERANCE)
-    }
-
-    /// Drift samples use only natural flight after release of the computers.
-    const fn observation_duration(&self) -> Duration {
-        if self.stabilising {
-            STABILISING_OBSERVATION_DURATION
-        } else {
-            OBSERVATION_DURATION
+    /// Current unforced verification window, absent during repositioning.
+    const fn stable_since(&self) -> Option<Duration> {
+        match self.phase {
+            AirspeedPhase::Repositioning { .. } => None,
+            AirspeedPhase::Stabilising { stable_since } => stable_since,
         }
     }
 
-    /// Restarts free-speed verification when another configured group is unsettled.
+    /// Restarts verification when another configured group is unsettled.
     pub(super) fn invalidate_stability(&mut self) {
-        self.stable_since = None;
+        if let AirspeedPhase::Stabilising { stable_since } = &mut self.phase {
+            *stable_since = None;
+        }
     }
 
     /// Whether the terminal IAS ramp command has been prepared.
     pub(super) const fn ramp_finished(&self) -> bool {
-        self.ramp_finished
+        matches!(
+            self.phase,
+            AirspeedPhase::Repositioning { finished: true, .. } | AirspeedPhase::Stabilising { .. }
+        )
     }
 
-    /// Discards observations made while aircraft systems were inhibited.
+    /// Stops IAS writes before live flight controls resume. IAS setters and body
+    /// acceleration are not a validated speed-hold loop during natural flight.
     pub(super) fn begin_stabilising(&mut self, now: Duration) {
-        self.stabilising = true;
-        self.throttles = A32nxThrottles::new();
-        self.invalidate_stability();
+        self.phase = AirspeedPhase::Stabilising { stable_since: None };
         self.reference_speed = None;
         self.last_drift = None;
-        self.time = now;
+        self.sampled_at = now;
+        self.airspeed_command = None;
+        self.write_throttles = false;
     }
 
-    /// Initial speed travel allowance, including a detour through the gear transit speed.
+    /// Initial travel allowance, including a detour through the gear transit speed.
     pub(super) fn ramp_seconds(&self, gear_pending: bool) -> f64 {
+        let ramped_target = match self.phase {
+            AirspeedPhase::Repositioning { ramped_target, .. } => ramped_target,
+            AirspeedPhase::Stabilising { .. } => self.target,
+        };
         let intermediate = if gear_pending {
             self.target.min(GEAR_TRANSIT_SPEED)
         } else {
             self.target
         };
-        ((self.ramped_target - intermediate).abs() + (self.target - intermediate).abs())
-            / AIRSPEED_RATE
+        ((ramped_target - intermediate).abs() + (self.target - intermediate).abs()) / AIRSPEED_RATE
     }
 
-    /// Readiness is cached; checking it never commands or samples the simulator.
+    /// Readiness uses complete drift samples without commanding or sampling the simulator.
     pub(super) fn is_ready(&self, target: f64) -> bool {
         self.target == target
             && self
-                .stable_since
-                .is_some_and(|since| self.time - since >= STABLE_DURATION)
+                .stable_since()
+                .is_some_and(|since| self.sampled_at - since >= STABLE_DURATION)
     }
 
-    /// Appends cached verification state without additional simulator reads or commands.
+    /// Appends cached verification state without additional simulator I/O.
     pub(super) fn describe_verification(&self, output: &mut String) {
         let stable_seconds = self
-            .stable_since
-            .map_or(0.0, |since| (self.time - since).as_secs_f64());
+            .stable_since()
+            .map_or(0.0, |since| (self.sampled_at - since).as_secs_f64());
         let drift = self
             .last_drift
             .map_or_else(|| "pending".to_owned(), |drift| format!("{drift:.4} kt/s"));
         output.push_str(&format!(
             "\n  calibrated_airspeed: ready={} stable_for={stable_seconds:.3}/{:.3} s drift={drift} drift_tolerance=+/-{DRIFT_TOLERANCE:.4} kt/s sample_age={:.3} s observation_interval={:.3} s ramp_finished={} throttle_feedback={}",
-            self.is_ready(self.target),
-            STABLE_DURATION.as_secs_f64(),
-            (self.ramp_time - self.time).as_secs_f64(),
-            self.observation_duration().as_secs_f64(),
-            self.ramp_finished,
-            self.stabilising,
+            self.is_ready(self.target), STABLE_DURATION.as_secs_f64(),
+            (self.updated_at - self.sampled_at).as_secs_f64(), STABILISING_OBSERVATION_DURATION.as_secs_f64(),
+            self.ramp_finished(), matches!(self.phase, AirspeedPhase::Stabilising { .. }),
         ));
     }
 
-    /// Submits both lever demands and, only before releasing the computers, the demanded IAS.
+    /// Submits the prepared lever and IAS commands, retaining observations for readiness.
     pub(super) fn submit(
         &self,
         simulator: &mut dyn SimulatorAdapter,
@@ -327,11 +321,30 @@ impl A32nxCalibratedAirspeed {
         if self.write_throttles {
             self.throttles.submit(simulator)?;
         }
-        if self.write_airspeed {
+        if let Some(demanded) = self.airspeed_command {
             simulator
-                .write(CALIBRATED_AIRSPEED, self.demanded, Some("knots"))
+                .write(CALIBRATED_AIRSPEED, demanded, Some("knots"))
                 .map_err(InitialisationError::Submit)?;
         }
         Ok(())
     }
+}
+
+/// Acceleration feedback and asymmetric raw-axis rates, applied only after release.
+fn throttle_increment(speed_error: f64, drift: f64, seconds: f64) -> f64 {
+    let desired_drift = (speed_error / SPEED_RECOVERY_SECONDS)
+        .clamp(-MAX_RECOVERY_ACCELERATION, MAX_RECOVERY_ACCELERATION);
+    let acceleration_error = desired_drift - drift;
+    let rate = if acceleration_error < 0.0
+        && (speed_error.abs() > 2.0 * SPEED_TOLERANCE || drift > 2.0 * DRIFT_TOLERANCE)
+    {
+        // Reduce promptly as recovery acceleration falls, including near target.
+        THROTTLE_RATE
+    } else if speed_error > 2.0 * SPEED_TOLERANCE {
+        THROTTLE_INCREASE_RATE
+    } else {
+        // Gentle increases avoid reversing an overspeed engine response too early.
+        FINE_THROTTLE_RATE
+    };
+    acceleration_error.clamp(-1.0, 1.0) * rate * seconds
 }
