@@ -62,10 +62,14 @@ pub struct InitialisationConfig {
     pub landing_gear: Option<LandingGear>,
     /// Optional strictly positive pressure altitude in feet.
     pub pressure_altitude: Option<f64>,
+    /// Optional strictly positive height above ground in feet, exclusive with pressure_altitude.
+    pub geometric_height: Option<f64>,
     /// Optional strictly positive calibrated airspeed in knots.
     pub calibrated_airspeed: Option<f64>,
-    /// Optional vertical speed in ft/min, positive climb; flight setup defaults to zero.
+    /// Optional vertical speed in ft/min, positive climb; defaults to zero without pitch.
     pub vertical_speed: Option<f64>,
+    /// Optional pitch attitude in degrees, positive nose up, exclusive with vertical_speed.
+    pub pitch: Option<f64>,
     /// Optional roll in degrees, positive right wing down, from -180 to 180 inclusive.
     pub roll: Option<f64>,
 }
@@ -83,24 +87,40 @@ impl InitialisationConfig {
             || self.flaps.is_some()
             || self.landing_gear.is_some()
             || self.pressure_altitude.is_some()
+            || self.geometric_height.is_some()
             || self.calibrated_airspeed.is_some()
             || self.vertical_speed.is_some()
+            || self.pitch.is_some()
             || self.roll.is_some()
     }
 
     /// Whether setup includes a flight path to settle using the aircraft's flight controls.
     pub const fn has_flight_conditions(&self) -> bool {
         self.pressure_altitude.is_some()
+            || self.geometric_height.is_some()
             || self.calibrated_airspeed.is_some()
             || self.vertical_speed.is_some()
+            || self.pitch.is_some()
     }
 
     /// Checks finite targets and basic mass consistency; aircraft limits belong to the adapter.
     fn validate(&self) -> Result<(), ConfigError> {
+        if self.pitch.is_some() && self.vertical_speed.is_some() {
+            return Err(ConfigError::ConflictingInitialisationLongitudinalTargets);
+        }
         if self.vertical_speed.is_some_and(|value| !value.is_finite()) {
             return Err(ConfigError::InvalidInitialisation {
                 field: "vertical_speed",
                 reason: "must be finite",
+            });
+        }
+        if self
+            .pitch
+            .is_some_and(|value| !value.is_finite() || !(-90.0..=90.0).contains(&value))
+        {
+            return Err(ConfigError::InvalidInitialisation {
+                field: "pitch",
+                reason: "must be finite and between -90 and 90 degrees inclusive",
             });
         }
         if self.flaps.is_some_and(|detent| detent > 4) {
@@ -147,8 +167,12 @@ impl InitialisationConfig {
                 reason: "must be finite and between -4 and 13.5 degrees inclusive",
             });
         }
+        if self.pressure_altitude.is_some() && self.geometric_height.is_some() {
+            return Err(ConfigError::ConflictingInitialisationAltitudeTargets);
+        }
         for (field, target) in [
             ("pressure_altitude", self.pressure_altitude),
+            ("geometric_height", self.geometric_height),
             ("calibrated_airspeed", self.calibrated_airspeed),
         ] {
             if target.is_some_and(|value| !value.is_finite() || value <= 0.0) {
@@ -206,8 +230,10 @@ impl Config {
                     "flaps",
                     "landing_gear",
                     "pressure_altitude",
+                    "geometric_height",
                     "calibrated_airspeed",
                     "vertical_speed",
+                    "pitch",
                     "roll",
                 ],
             )?;
@@ -618,13 +644,69 @@ mod tests {
     }
 
     #[test]
-    fn pitch_is_rejected_as_an_unknown_initialisation_field() {
-        for body in ["pitch = 0.0", "pressure_altitude = 10000\npitch = 3.5"] {
-            assert!(
-                matches!(Config::new(&format!("{VALID_CONFIG}\n[initialisation]\n{body}\n")),
-                Err(ConfigError::UnexpectedField { section, field })
-                    if section == "initialisation" && field == "pitch")
-            );
+    fn pitch_is_a_signed_alternative_to_vertical_speed() {
+        let parse =
+            |body: &str| Config::new(&format!("{VALID_CONFIG}\n[initialisation]\n{body}\n"));
+        for pitch in [-90.0, -2.0, 0.0, 2.1, 90.0] {
+            let targets = parse(&format!("pitch = {pitch}"))
+                .unwrap()
+                .initialisation
+                .unwrap();
+            assert_eq!(targets.pitch, Some(pitch));
+            assert_eq!(targets.vertical_speed, None);
+            assert!(targets.has_targets());
+            assert!(targets.has_flight_conditions());
+        }
+        assert!(parse("geometric_height = 505\ncalibrated_airspeed = 133\npitch = 2.1").is_ok());
+        assert!(matches!(
+            parse("pitch = 2.1\nvertical_speed = -656"),
+            Err(ConfigError::ConflictingInitialisationLongitudinalTargets)
+        ));
+        for pitch in ["-90.001", "90.001", "nan", "inf", "-inf"] {
+            assert!(matches!(
+                parse(&format!("pitch = {pitch}")),
+                Err(ConfigError::InvalidInitialisation { field: "pitch", .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn pitch_setup_rejects_a_manual_altitude_offset() {
+        let config = format!(
+            "{VALID_CONFIG}\n[initialisation]\npitch = 0.2\ngeometric_height = 505\npitch_altitude_offset = 650"
+        );
+        assert!(matches!(
+            Config::new(&config),
+            Err(ConfigError::UnexpectedField { section, field })
+                if section == "initialisation" && field == "pitch_altitude_offset"
+        ));
+    }
+
+    #[test]
+    fn geometric_height_is_an_alternative_altitude_target() {
+        let parse =
+            |body: &str| Config::new(&format!("{VALID_CONFIG}\n[initialisation]\n{body}\n"));
+        let targets = parse("geometric_height = 10000")
+            .unwrap()
+            .initialisation
+            .unwrap();
+        assert_eq!(targets.geometric_height, Some(10000.0));
+        assert_eq!(targets.pressure_altitude, None);
+        assert!(targets.has_targets());
+        assert!(targets.has_flight_conditions());
+        assert!(parse("geometric_height = 10000.0\ncalibrated_airspeed = 250").is_ok());
+        assert!(matches!(
+            parse("pressure_altitude = 10000\ngeometric_height = 10000"),
+            Err(ConfigError::ConflictingInitialisationAltitudeTargets)
+        ));
+        for value in ["0", "-1", "nan", "inf", "-inf"] {
+            assert!(matches!(
+                parse(&format!("geometric_height = {value}")),
+                Err(ConfigError::InvalidInitialisation {
+                    field: "geometric_height",
+                    ..
+                })
+            ));
         }
     }
 
@@ -781,8 +863,10 @@ mod tests {
                 flaps: None,
                 landing_gear: None,
                 pressure_altitude: None,
+                geometric_height: None,
                 calibrated_airspeed: None,
                 vertical_speed: None,
+                pitch: None,
                 roll: None,
             })
         );

@@ -18,6 +18,12 @@ pub enum ConfigError {
         "initialisation.zfw, initialisation.gw and initialisation.gwcg must be supplied together or all omitted"
     )]
     IncompleteInitialisationMassBalance,
+    #[error(
+        "initialisation.pressure_altitude and initialisation.geometric_height are mutually exclusive"
+    )]
+    ConflictingInitialisationAltitudeTargets,
+    #[error("initialisation.pitch and initialisation.vertical_speed are mutually exclusive")]
+    ConflictingInitialisationLongitudinalTargets,
     #[error("invalid initialisation.{field}: {reason}")]
     InvalidInitialisation {
         field: &'static str,
@@ -113,15 +119,31 @@ pub enum ConfigFileError {
 /// Initialisation submission, readback, readiness and deadline failures.
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum InitialisationError {
+    #[error("aircraft contacted the ground before pitch initialisation completed")]
+    GroundContactDuringPitchSetup,
+    #[error(
+        "cannot approach pitch playback altitude {target} ft at {rate:+.2} ft/s from the calculated starting altitude {seed} ft"
+    )]
+    InvalidPitchApproachAltitude { target: f64, rate: f64, seed: f64 },
     #[error("invalid flight-path setup: {reason}")]
     InvalidFlightPath { reason: &'static str },
     #[error(
-        "crossed playback pressure altitude {target} ft at {current} ft before flight conditions stabilised (vertical speed target {vertical_speed} ft/min)"
+        "crossed playback {field} {target} ft at {current} ft before flight conditions stabilised (vertical speed target {vertical_speed} ft/min)"
     )]
     MissedPlaybackAltitude {
+        field: &'static str,
         target: f64,
         current: f64,
         vertical_speed: f64,
+    },
+    #[error(
+        "passed playback {field} {target} ft at {current} ft before conditions stabilised at pitch {pitch} deg"
+    )]
+    MissedPitchPlaybackAltitude {
+        field: &'static str,
+        target: f64,
+        current: f64,
+        pitch: f64,
     },
     #[error(
         "invalid initialisation {field} {degrees} degrees; must be finite and between {minimum} and {maximum} degrees inclusive"
@@ -140,6 +162,15 @@ pub enum InitialisationError {
     InvalidAltitudeCorrection {
         plane_altitude: f64,
         pressure_altitude: f64,
+        target: f64,
+        value: f64,
+    },
+    #[error(
+        "geometric_height correction from {plane_altitude} ft plane altitude and {observed} ft above ground to {target} ft above ground produced non-finite demand {value}"
+    )]
+    InvalidGeometricHeightDemand {
+        plane_altitude: f64,
+        observed: f64,
         target: f64,
         value: f64,
     },

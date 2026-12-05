@@ -13,6 +13,22 @@ use crate::configuration::{decode_discrete_word, read_native, read_simvar, valid
 
 /// Simulator contact state; gear-up commands wait for an airborne observation.
 pub(super) const SIM_ON_GROUND: &str = "A:SIM ON GROUND";
+
+/// Reads and validates the simulator's ground-contact state.
+pub(super) fn read_on_ground(
+    simulator: &mut dyn SimulatorAdapter,
+) -> Result<bool, InitialisationError> {
+    match read_simvar(simulator, SIM_ON_GROUND, "bool")? {
+        0.0 => Ok(false),
+        1.0 => Ok(true),
+        value => Err(InitialisationError::InvalidReadback {
+            variable: SIM_ON_GROUND,
+            value,
+            reason: "ground state must be exactly 0 or 1",
+        }),
+    }
+}
+
 /// SDK Mach readback for the published A32NX gear operating limits.
 pub(super) const AIRSPEED_MACH: &str = "A:AIRSPEED MACH";
 
@@ -45,25 +61,13 @@ impl A32nxLandingGear {
     pub(super) fn prepare(
         simulator: &mut dyn SimulatorAdapter,
         target: LandingGear,
+        airborne_checked: bool,
     ) -> Result<Self, InitialisationError> {
         for variable in GEAR_VARIABLES {
             validate_interface(simulator, variable)?;
         }
-        let on_ground = if target == LandingGear::Up {
-            match read_simvar(simulator, SIM_ON_GROUND, "bool")? {
-                0.0 => false,
-                1.0 => true,
-                value => {
-                    return Err(InitialisationError::InvalidReadback {
-                        variable: SIM_ON_GROUND,
-                        value,
-                        reason: "ground state must be exactly 0 or 1",
-                    });
-                }
-            }
-        } else {
-            false
-        };
+        let on_ground =
+            target == LandingGear::Up && !airborne_checked && read_on_ground(simulator)?;
         let airspeed = read_simvar(simulator, CALIBRATED_AIRSPEED, "knots")?;
         let mach = read_simvar(simulator, AIRSPEED_MACH, "mach")?;
         for (variable, value) in [(CALIBRATED_AIRSPEED, airspeed), (AIRSPEED_MACH, mach)] {

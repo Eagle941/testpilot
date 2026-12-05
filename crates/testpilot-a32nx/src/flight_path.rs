@@ -11,7 +11,7 @@ use testpilot_core::config::InitialisationConfig;
 use testpilot_core::error::InitialisationError;
 use testpilot_core::simulator::SimulatorAdapter;
 
-use crate::altitude::ALTITUDE_TOLERANCE;
+use crate::altitude::{ALTITUDE_TOLERANCE, AltitudeReference};
 use crate::configuration::validate_interface;
 use crate::orientation::{A32nxPitch, A32nxRoll};
 use crate::ths::{TRIM_POSITION, read_trim_degrees};
@@ -24,6 +24,10 @@ pub(super) const STICK_EVENTS: [&str; 2] = ["K:AXIS_ELEVATOR_SET", "K:AXIS_AILER
 pub(super) const VS_TOLERANCE: f64 = 50.0;
 /// Time reserved before the requested altitude for establishing a steady climb/descent.
 pub(super) const ALTITUDE_LEAD_SECONDS: f64 = 60.0;
+/// Vertical clearance above the playback target for measuring the natural flight path.
+pub(super) const PITCH_PROBE_CLEARANCE: f64 = 1800.0;
+/// Extra time for the pitch probe and the flight from the calculated approach altitude.
+pub(super) const PITCH_APPROACH_ALLOWANCE: f64 = 120.0;
 /// Required interval with neutral stick and settled trim.
 const STABLE_TIME: Duration = Duration::from_secs(3);
 /// Maximum automatic sidestick deflection; the output is a physical actuator demand.
@@ -32,6 +36,67 @@ const MAX_STICK: f64 = 0.2;
 const STICK_RATE: f64 = 0.2;
 /// Centre the flight path before reaching the wider altitude acceptance boundary.
 const ALTITUDE_CONTROL_BAND: f64 = 5.0;
+
+/// A measured pitch approach using the same altitude reference as playback.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PitchApproach {
+    /// Repositioning altitude calculated from the settled altitude trend.
+    pub(super) seed: f64,
+    /// Expected direction of travel through the playback altitude.
+    pub(super) direction: f64,
+}
+
+/// Records the altitude trend while the natural-flight readiness conditions hold.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PitchProbe {
+    /// First release from repositioning, used to estimate time to settle again.
+    released_at: Duration,
+    /// First settled altitude and its timestamp.
+    baseline: Option<(Duration, f64)>,
+}
+
+impl PitchProbe {
+    /// Starts one measurement after releasing the aircraft systems.
+    pub(super) const fn new(released_at: Duration) -> Self {
+        Self {
+            released_at,
+            baseline: None,
+        }
+    }
+
+    /// Calculates the lead-in once the altitude trend has been sampled under steady conditions.
+    pub(super) fn observe(
+        &mut self,
+        path: &A32nxFlightPath,
+        target: f64,
+        ready: bool,
+    ) -> Result<Option<PitchApproach>, InitialisationError> {
+        let Some(altitude) = path.altitude.filter(|_| ready) else {
+            self.baseline = None;
+            return Ok(None);
+        };
+        let (started_at, starting_altitude) = *self.baseline.get_or_insert((path.time, altitude));
+        let elapsed = path.time - started_at;
+        if elapsed < STABLE_TIME {
+            return Ok(None);
+        }
+        let rate = (altitude - starting_altitude) / elapsed.as_secs_f64();
+        let settling_allowance = (started_at - self.released_at).as_secs_f64() + 5.0;
+        let travel = rate * settling_allowance;
+        let (seed, direction) = if travel.abs() <= ALTITUDE_CONTROL_BAND {
+            (target, 0.0)
+        } else {
+            (target - travel, rate.signum())
+        };
+        if !seed.is_finite() || seed <= 0.0 {
+            return Err(InitialisationError::InvalidPitchApproachAltitude { target, rate, seed });
+        }
+        println!(
+            "TESTPILOT: pitch approach rate={rate:+.2} ft/s seed={seed:.2} ft target={target:.2} ft"
+        );
+        Ok(Some(PitchApproach { seed, direction }))
+    }
+}
 
 /// Flight-path observations and controller history for one stabilisation phase.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -46,9 +111,9 @@ pub(super) struct A32nxFlightPath {
     time: Duration,
     /// Start of the unforced verification interval.
     stable_since: Option<Duration>,
-    /// Initial natural-flight pressure altitude in feet and its simulator timestamp.
+    /// Initial natural-flight altitude in feet and its simulator timestamp.
     reference: Option<(f64, Duration)>,
-    /// Latest pressure altitude in feet.
+    /// Latest altitude in feet in the configured reference.
     pub(super) altitude: Option<f64>,
     /// Target altitude was crossed on this update in the demanded direction.
     crossed_altitude: bool,
@@ -58,17 +123,20 @@ impl A32nxFlightPath {
     /// Validates additional interfaces before any initialisation command.
     pub(super) fn validate(
         simulator: &mut dyn SimulatorAdapter,
-        target: f64,
+        vertical_speed: Option<f64>,
     ) -> Result<(), InitialisationError> {
-        if !target.is_finite() {
+        if vertical_speed.is_some_and(|target| !target.is_finite()) {
             return Err(InitialisationError::InvalidFlightPath {
                 reason: "vertical speed must be finite",
             });
         }
         validate_interface(simulator, TRIM_POSITION)?;
-        simulator
-            .validate_read(VERTICAL_SPEED, Some("feet/minute"))
-            .map_err(InitialisationError::Readback)
+        if vertical_speed.is_some() {
+            simulator
+                .validate_read(VERTICAL_SPEED, Some("feet/minute"))
+                .map_err(InitialisationError::Readback)?;
+        }
+        Ok(())
     }
 
     /// Chooses the reposition height on the approach side of the playback altitude.
@@ -79,7 +147,7 @@ impl A32nxFlightPath {
         let start = target - vertical_speed * ALTITUDE_LEAD_SECONDS / 60.0;
         if !start.is_finite() || start <= 0.0 {
             return Err(InitialisationError::InvalidFlightPath {
-                reason: "climb/descent lead-in must have a finite positive pressure altitude",
+                reason: "climb/descent lead-in must have a finite positive altitude",
             });
         }
         Ok(start)
@@ -90,12 +158,13 @@ impl A32nxFlightPath {
         simulator: &mut dyn SimulatorAdapter,
         targets: InitialisationConfig,
         (pitch, bank): (&A32nxPitch, &A32nxRoll),
-        observed: f64,
-        altitude: Option<f64>,
+        vertical_speed: Option<f64>,
+        (altitude, direction): (Option<f64>, f64),
         now: Duration,
         previous: Option<Self>,
     ) -> Result<Self, InitialisationError> {
-        let target = targets.vertical_speed.unwrap_or(0.0);
+        let target_vs = targets.vertical_speed.unwrap_or(0.0);
+        let altitude_target = AltitudeReference::configured(targets).map(|(_, target)| target);
         let pitch_rate = pitch.rate;
         let roll_rate = bank.rate;
         let bank = bank.observed;
@@ -107,18 +176,41 @@ impl A32nxFlightPath {
                     current: now,
                 })
         })?;
-        let reference = previous
-            .and_then(|p| p.reference)
-            .or_else(|| altitude.map(|height| (height, now)));
-        let reference_altitude = if target == 0.0 {
-            targets.pressure_altitude
+        let reference = if vertical_speed.is_some() {
+            previous
+                .and_then(|p| p.reference)
+                .or_else(|| altitude.map(|height| (height, now)))
         } else {
-            reference.map(|(height, time)| height + target * (now - time).as_secs_f64() / 60.0)
+            None
         };
-        let path_error = reference_altitude
-            .zip(altitude)
-            .map_or(0.0, |(reference, altitude)| reference - altitude);
-        let demanded_vs = target + (path_error * 6.0).clamp(-500.0, 500.0);
+        let (pitch_correction, longitudinal_ready, needs_capture, demanded_vs) =
+            if let Some(observed) = vertical_speed {
+                let reference_altitude = if target_vs == 0.0 {
+                    altitude_target
+                } else {
+                    reference.map(|(height, time)| {
+                        height + target_vs * (now - time).as_secs_f64() / 60.0
+                    })
+                };
+                let path_error = reference_altitude
+                    .zip(altitude)
+                    .map_or(0.0, |(reference, altitude)| reference - altitude);
+                let demanded = target_vs + (path_error * 6.0).clamp(-500.0, 500.0);
+                (
+                    (demanded - observed) * 0.00008,
+                    (observed - target_vs).abs() <= VS_TOLERANCE
+                        && path_error.abs() <= ALTITUDE_TOLERANCE,
+                    path_error.abs() > ALTITUDE_CONTROL_BAND,
+                    Some(demanded),
+                )
+            } else {
+                (
+                    0.025 * (pitch.target - pitch.observed),
+                    pitch.is_ready(),
+                    false,
+                    None,
+                )
+            };
         let bank_target = targets.roll.unwrap_or(0.0);
         let bank_error = (bank_target - bank + 180.0).rem_euclid(360.0) - 180.0;
         let trim_rate = previous.and_then(|p| {
@@ -128,14 +220,11 @@ impl A32nxFlightPath {
                 Some((trim - p.trim) / elapsed.as_secs_f64())
             }
         });
-        let near_path = (observed - target).abs() <= VS_TOLERANCE
-            && path_error.abs() <= ALTITUDE_TOLERANCE
-            && bank_error.abs() <= 0.5;
-        let needs_correction = !near_path || path_error.abs() > ALTITUDE_CONTROL_BAND;
+        let near_path = longitudinal_ready && bank_error.abs() <= 0.5;
+        let needs_correction = !near_path || needs_capture;
         let desired = if needs_correction {
             [
-                ((demanded_vs - observed) * 0.00008 - pitch_rate * 0.04)
-                    .clamp(-MAX_STICK, MAX_STICK),
+                (pitch_correction - pitch_rate * 0.04).clamp(-MAX_STICK, MAX_STICK),
                 (bank_error * 0.025 - roll_rate * 0.04).clamp(-MAX_STICK, MAX_STICK),
             ]
         } else {
@@ -157,21 +246,31 @@ impl A32nxFlightPath {
         } else {
             None
         };
-        let crossed_altitude = targets
-            .pressure_altitude
+        let crossed_altitude = altitude_target
             .zip(previous.and_then(|p| p.altitude))
             .zip(altitude)
             .is_some_and(|((goal, old), current)| {
-                (old - goal) * target < 0.0 && (current - goal) * target >= 0.0
+                (old - goal) * direction < 0.0 && (current - goal) * direction >= 0.0
             });
         if previous.is_none_or(|previous| now.as_secs() != previous.time.as_secs()) {
-            println!(
-                "TESTPILOT: flight path t={:.6} s altitude={altitude:?} ft vertical_speed={observed:+.1} ft/min demanded_vs={demanded_vs:+.1} ft/min pitch={:.3} deg pitch_rate={pitch_rate:+.3} deg/s bank={bank:.3} deg sticks=({:+.4},{:+.4}) trim={trim:+.3} deg trim_rate={trim_rate:?} deg/s",
-                now.as_secs_f64(),
-                pitch.observed,
-                sticks[0],
-                sticks[1],
-            );
+            if let Some((observed, demanded)) = vertical_speed.zip(demanded_vs) {
+                println!(
+                    "TESTPILOT: flight path t={:.6} s altitude={altitude:?} ft vertical_speed={observed:+.1} ft/min demanded_vs={demanded:+.1} ft/min pitch={:.3} deg pitch_rate={pitch_rate:+.3} deg/s bank={bank:.3} deg sticks=({:+.4},{:+.4}) trim={trim:+.3} deg trim_rate={trim_rate:?} deg/s",
+                    now.as_secs_f64(),
+                    pitch.observed,
+                    sticks[0],
+                    sticks[1],
+                );
+            } else {
+                println!(
+                    "TESTPILOT: flight path t={:.6} s altitude={altitude:?} ft pitch_target={:.3} deg pitch={:.3} deg pitch_rate={pitch_rate:+.3} deg/s bank={bank:.3} deg sticks=({:+.4},{:+.4}) trim={trim:+.3} deg trim_rate={trim_rate:?} deg/s",
+                    now.as_secs_f64(),
+                    pitch.target,
+                    pitch.observed,
+                    sticks[0],
+                    sticks[1],
+                );
+            }
         }
         Ok(Self {
             trim,
@@ -212,11 +311,11 @@ impl A32nxFlightPath {
     }
 
     /// Detects an altitude crossing that cannot be accepted after the current update.
-    pub(super) fn missed_altitude(&self, target: f64, vertical_speed: f64) -> bool {
-        vertical_speed != 0.0
+    pub(super) fn missed_altitude(&self, target: f64, direction: f64) -> bool {
+        direction != 0.0
             && !self.crossed_altitude
-            && self.altitude.is_some_and(|current| {
-                (current - target) * vertical_speed.signum() > ALTITUDE_TOLERANCE
-            })
+            && self
+                .altitude
+                .is_some_and(|current| (current - target) * direction > ALTITUDE_TOLERANCE)
     }
 }

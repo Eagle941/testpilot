@@ -1,10 +1,13 @@
 format_version = 1
 input_file = "scenario.csv"
 
-# Optional A32NX initial flight conditions; both targets must be finite and positive.
+# Optional A32NX initial flight conditions.
 # [initialisation]
-# pressure_altitude = 10000.0 # feet; readiness within 10 ft
+# geometric_height = 10000.0 # feet above ground; readiness within 10 ft
+# pressure_altitude = 10000.0 # alternative to geometric_height
 # calibrated_airspeed = 250.0 # knots; readiness within 1 kt
+# pitch = 2.1 # degrees, positive nose up
+# vertical_speed = 0.0 # feet per minute, positive climb; alternative to pitch
 
 [inject.0]
 name = "sidestick_pitch_position"

@@ -1098,8 +1098,10 @@ unit = "radians"
                     flaps: None,
                     landing_gear: None,
                     pressure_altitude: None,
+                    geometric_height: None,
                     calibrated_airspeed: None,
                     vertical_speed: None,
+                    pitch: None,
                     roll: None,
                 }))
         );

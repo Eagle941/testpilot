@@ -29,16 +29,22 @@ const STABILISING_OBSERVATION_DURATION: Duration = Duration::from_secs(1);
 const SETTLING_DURATION: Duration = Duration::from_millis(500);
 /// Sustained verification with fixed levers and no IAS writes.
 const STABLE_DURATION: Duration = Duration::from_secs(3);
-/// Maximum raw EX1 reduction rate, reached at a feedback magnitude of 1 kt/s.
+/// Maximum raw EX1 reduction rate during large speed errors.
 const THROTTLE_RATE: f64 = 4096.0;
-/// Recover promptly from the idle seed after releasing inhibited computers.
+/// Maximum raw EX1 increase rate during large underspeed errors.
 const THROTTLE_INCREASE_RATE: f64 = 8192.0;
-/// Gentle corrections near trim, including thrust increases while overspeed.
-const FINE_THROTTLE_RATE: f64 = 2048.0;
+/// Raw EX1 correction rate near capture, where engine lag can drive repeated overshoot.
+const FINE_THROTTLE_RATE: f64 = 1024.0;
+/// Speed error in knots at which the full recovery rate is available.
+const FULL_RECOVERY_ERROR: f64 = 7.0;
 /// Convert speed error into desired acceleration during throttle-only settling.
 const SPEED_RECOVERY_SECONDS: f64 = 16.0;
 /// Avoid holding maximum thrust merely to chase an unnecessarily high recovery rate.
 const MAX_RECOVERY_ACCELERATION: f64 = 0.5;
+/// Damping gain for lever movement still working through engine response, in kt/s per raw axis unit.
+const PENDING_THRUST_GAIN: f64 = 0.0004;
+/// Limit the damping term so measured drift retains authority under sustained disturbances.
+const MAX_PENDING_THRUST_ACCELERATION: f64 = 1.5;
 /// IAS setpoint rate in knots per simulator second.
 const AIRSPEED_RATE: f64 = 5.0;
 /// Intermediate IAS ceiling while configured landing gear is not yet ready.
@@ -214,13 +220,19 @@ impl A32nxAirspeed {
         }
         let seconds = elapsed.as_secs_f64();
         let drift = (observed - reference) / seconds;
+        let pending_acceleration = (self.throttles.pending_movement(elapsed) * PENDING_THRUST_GAIN)
+            .clamp(
+                -MAX_PENDING_THRUST_ACCELERATION,
+                MAX_PENDING_THRUST_ACCELERATION,
+            );
+        let predicted_drift = drift + pending_acceleration;
         self.write_throttles = true;
         if let AirspeedPhase::Stabilising { stable_since } = &mut self.phase {
             let stable = within_speed && drift.abs() <= DRIFT_TOLERANCE;
             let increment = if stable {
                 0.0
             } else {
-                throttle_increment(self.target - observed, drift, seconds)
+                throttle_increment(self.target - observed, predicted_drift, seconds)
             };
             let fixed_levers = self.throttles.adjust(increment);
             if stable && fixed_levers {
@@ -233,7 +245,7 @@ impl A32nxAirspeed {
         self.last_drift = Some(drift);
         self.sampled_at = now;
         println!(
-            "TESTPILOT: IAS settling t={:.6} s observed={observed:.4} kt target={:.4} kt drift={drift:+.4} kt/s throttles={:?}",
+            "TESTPILOT: IAS settling t={:.6} s observed={observed:.4} kt target={:.4} kt drift={drift:+.4} kt/s predicted_drift={predicted_drift:+.4} kt/s throttles={:?}",
             now.as_secs_f64(),
             self.target,
             self.throttles,
@@ -330,21 +342,20 @@ impl A32nxAirspeed {
     }
 }
 
-/// Acceleration feedback and asymmetric raw-axis rates, applied only after release.
-fn throttle_increment(speed_error: f64, drift: f64, seconds: f64) -> f64 {
+/// Acceleration feedback with a gradual transition from capture to coarse recovery.
+fn throttle_increment(speed_error: f64, predicted_drift: f64, seconds: f64) -> f64 {
     let desired_drift = (speed_error / SPEED_RECOVERY_SECONDS)
         .clamp(-MAX_RECOVERY_ACCELERATION, MAX_RECOVERY_ACCELERATION);
-    let acceleration_error = desired_drift - drift;
-    let rate = if acceleration_error < 0.0
-        && (speed_error.abs() > 2.0 * SPEED_TOLERANCE || drift > 2.0 * DRIFT_TOLERANCE)
-    {
-        // Reduce promptly as recovery acceleration falls, including near target.
-        THROTTLE_RATE
-    } else if speed_error > 2.0 * SPEED_TOLERANCE {
-        THROTTLE_INCREASE_RATE
+    let acceleration_error = desired_drift - predicted_drift;
+    let (recovery_error, recovery_rate) = if acceleration_error < 0.0 {
+        (speed_error.abs(), THROTTLE_RATE)
     } else {
-        // Gentle increases avoid reversing an overspeed engine response too early.
-        FINE_THROTTLE_RATE
+        // Thrust increases during overspeed stay at the fine rate.
+        (speed_error, THROTTLE_INCREASE_RATE)
     };
+    let capture_error = 2.0 * SPEED_TOLERANCE;
+    let recovery_weight =
+        ((recovery_error - capture_error) / (FULL_RECOVERY_ERROR - capture_error)).clamp(0.0, 1.0);
+    let rate = FINE_THROTTLE_RATE + (recovery_rate - FINE_THROTTLE_RATE) * recovery_weight;
     acceleration_error.clamp(-1.0, 1.0) * rate * seconds
 }

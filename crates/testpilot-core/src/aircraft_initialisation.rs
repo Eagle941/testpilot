@@ -97,6 +97,20 @@ pub trait AircraftInitialiser {
         target: Option<f64>,
     ) -> Result<bool, InitialisationError>;
 
+    /// Checks the pre-submission geometric-height observation; omitted targets are ready.
+    fn check_geometric_height(
+        &self,
+        _simulator: &mut dyn SimulatorAdapter,
+        target: Option<f64>,
+    ) -> Result<bool, InitialisationError> {
+        if target.is_some() {
+            return Err(InitialisationError::MissingReadback {
+                field: "geometric_height",
+            });
+        }
+        Ok(true)
+    }
+
     /// Checks the pre-submission calibrated-airspeed observation; omitted targets are ready.
     fn check_calibrated_airspeed(
         &self,
@@ -114,6 +128,18 @@ pub trait AircraftInitialiser {
             return Err(InitialisationError::MissingReadback {
                 field: "vertical_speed",
             });
+        }
+        Ok(true)
+    }
+
+    /// Checks an explicit pitch target; aircraft implementations supply its feedback.
+    fn check_pitch(
+        &self,
+        _simulator: &mut dyn SimulatorAdapter,
+        target: Option<f64>,
+    ) -> Result<bool, InitialisationError> {
+        if target.is_some() {
+            return Err(InitialisationError::MissingReadback { field: "pitch" });
         }
         Ok(true)
     }
@@ -150,9 +176,11 @@ pub trait AircraftInitialiser {
         let landing_gear = self.check_landing_gear(simulator, targets.landing_gear)?;
         let pressure_altitude =
             self.check_pressure_altitude(simulator, targets.pressure_altitude)?;
+        let geometric_height = self.check_geometric_height(simulator, targets.geometric_height)?;
         let calibrated_airspeed =
             self.check_calibrated_airspeed(simulator, targets.calibrated_airspeed)?;
         let vertical_speed = self.check_vertical_speed(simulator, targets.vertical_speed)?;
+        let pitch = self.check_pitch(simulator, targets.pitch)?;
         let roll = self.check_roll(simulator, targets.roll)?;
         Ok(InitialisationConfig {
             zfw: targets.zfw.filter(|_| !zfw),
@@ -162,8 +190,10 @@ pub trait AircraftInitialiser {
             flaps: targets.flaps.filter(|_| !flaps),
             landing_gear: targets.landing_gear.filter(|_| !landing_gear),
             pressure_altitude: targets.pressure_altitude.filter(|_| !pressure_altitude),
+            geometric_height: targets.geometric_height.filter(|_| !geometric_height),
             calibrated_airspeed: targets.calibrated_airspeed.filter(|_| !calibrated_airspeed),
             vertical_speed: targets.vertical_speed.filter(|_| !vertical_speed),
+            pitch: targets.pitch.filter(|_| !pitch),
             roll: targets.roll.filter(|_| !roll),
         })
     }
@@ -344,8 +374,10 @@ pub(crate) mod tests {
         flaps: Some(2),
         landing_gear: Some(LandingGear::Down),
         pressure_altitude: Some(10000.0),
+        geometric_height: None,
         calibrated_airspeed: Some(250.0),
         vertical_speed: None,
+        pitch: None,
         roll: Some(0.0),
     };
 

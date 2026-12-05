@@ -73,11 +73,13 @@ impl Initialisation {
                         "pressure_altitude",
                         self.pending.pressure_altitude.is_some(),
                     ),
+                    ("geometric_height", self.pending.geometric_height.is_some()),
                     (
                         "calibrated_airspeed",
                         self.pending.calibrated_airspeed.is_some(),
                     ),
                     ("vertical_speed", self.pending.vertical_speed.is_some()),
+                    ("pitch", self.pending.pitch.is_some()),
                     ("roll", self.pending.roll.is_some()),
                 ]
                 .into_iter()
@@ -102,8 +104,10 @@ mod tests {
         flaps: None,
         landing_gear: None,
         pressure_altitude: None,
+        geometric_height: None,
         calibrated_airspeed: None,
         vertical_speed: None,
+        pitch: None,
         roll: None,
     };
 

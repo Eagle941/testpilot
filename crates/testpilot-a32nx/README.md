@@ -11,7 +11,7 @@ gwcg = 25.0
 ths = 1.0
 flaps = 2
 landing_gear = "down"
-pressure_altitude = 10000.0
+geometric_height = 10000.0
 calibrated_airspeed = 250.0
 vertical_speed = 0.0
 roll = 0.0
@@ -28,18 +28,20 @@ roll = 0.0
 | `flaps` | Lever detent | Integer 0 (UP) to 4 (FULL) |
 | `landing_gear` | Gear demand | `"up"` or `"down"` |
 | `pressure_altitude` | Pressure altitude at playback start, ft | Strictly positive |
+| `geometric_height` | Height above the surface below the aircraft at playback start, ft | Strictly positive |
 | `calibrated_airspeed` | Calibrated airspeed, kt | Strictly positive |
-| `vertical_speed` | Vertical speed, ft/min, positive climb | Any finite value; defaults to 0 for flight setup |
+| `vertical_speed` | Vertical speed, ft/min, positive climb | Any finite value; defaults to 0 when pitch is omitted |
+| `pitch` | Pitch attitude, degrees, positive nose up | −90 to 90 |
 | `roll` | Roll, degrees, positive right wing down | −180 to 180 |
 
-All numeric values must be finite; bounds are inclusive. Supply `zfw`, `gw` and
-`gwcg` together or omit all three. Other fields are independently optional.
-Altitude, airspeed or vertical-speed setup seeds pitch at 0 degrees and defaults
-omitted roll to 0 degrees. Pitch is not configurable; natural climb/descent pitch
-is established by vertical-speed feedback after repositioning. THS is a reposition
-seed during flight setup; roll remains a bank target. Otherwise omitted axes
-receive no commands. Unknown fields, including `pitch`, and invalid values are rejected.
-An empty table behaves as an omitted section.
+All numeric values must be finite and bounds are inclusive. Supply `zfw`, `gw` and
+`gwcg` together or omit all three. Choose at most one altitude field and at most
+one of `pitch` and `vertical_speed`. Flight setup defaults omitted roll to 0 degrees.
+Vertical-speed setup seeds pitch at 0 degrees and uses vertical-speed feedback
+after repositioning. Pitch setup seeds the requested attitude and uses pitch
+feedback after repositioning. THS is a reposition seed during flight setup.
+Unknown fields and invalid values are rejected. An empty table behaves as an
+omitted section.
 
 ## Setup behaviour
 
@@ -56,9 +58,19 @@ Playback requires three seconds of unforced stability with settled trim and near
 neutral stick. Setup commands stop before playback; flight conditions are not held
 during playback.
 
-A climb/descent with a playback altitude starts 60 seconds of vertical travel
-before that altitude; the lead-in altitude must remain positive. Playback waits
-for arrival within 10 ft or a crossing; passing it before settling fails the run.
+With a nonzero `vertical_speed`, setup starts 60 seconds of vertical travel before
+the requested playback altitude. Playback waits for arrival within 10 ft or a
+crossing. Passing it before settling fails the run.
+
+Pitch must settle within 0.5° with a pitch rate within 0.1°/s. When pitch and an
+altitude are configured together, setup first establishes the requested pitch and
+airspeed at a staging altitude. It then uses the measured rate of altitude change
+to calculate a starting point for the approach to the playback altitude.
+Playback waits for arrival within 10 ft or a crossing with all targets settled.
+Passing the target before settling or contacting the ground during pitch
+stabilisation fails the run.
+
+With `geometric_height`, altitude is measured above the surface below the aircraft.
 
 `L:A32NX_IS_READY` is set to `0` before setup commands and to `1` when the altitude
 and speed ramps finish, before stability verification. Stop, failure and timeout

@@ -24,7 +24,7 @@ pub(super) const ANGLE_TOLERANCE: f64 = 0.5;
 /// Inclusive repositioning rate tolerance in degrees per second.
 pub(super) const RATE_TOLERANCE: f64 = 0.1;
 
-/// Fixed zero-pitch seed and observations using the A32NX pitch interfaces.
+/// Pitch seed and observations using the A32NX pitch interfaces.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct A32nxPitch {
     /// Shared orientation configured for pitch repositioning.
@@ -32,13 +32,24 @@ pub(super) struct A32nxPitch {
 }
 
 impl A32nxPitch {
-    /// Captures pitch and pitch rate with the fixed zero-degree setup target.
-    pub(super) fn new(simulator: &mut dyn SimulatorAdapter) -> Result<Self, InitialisationError> {
+    /// Validates the requested pitch and captures angle and pitch rate.
+    pub(super) fn new(
+        simulator: &mut dyn SimulatorAdapter,
+        target: f64,
+    ) -> Result<Self, InitialisationError> {
+        if !target.is_finite() || !(-90.0..=90.0).contains(&target) {
+            return Err(InitialisationError::InvalidAttitudeTarget {
+                field: "pitch",
+                degrees: target,
+                minimum: -90.0,
+                maximum: 90.0,
+            });
+        }
         Orientation::new(
             simulator,
             [ANGLE_TOLERANCE, RATE_TOLERANCE],
             [PITCH, PITCH_RATE],
-            0.0,
+            target,
         )
         .map(|orientation| Self { orientation })
     }

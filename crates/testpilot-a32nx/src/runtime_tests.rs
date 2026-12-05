@@ -17,7 +17,9 @@ use testpilot_core::simulator::SimulatorAdapter;
 use super::{A32nxInitialiser, AIRCRAFT_READY, DEVELOPER_STATE};
 
 use crate::airspeed::CALIBRATED_AIRSPEED;
-use crate::altitude::{PLANE_ALTITUDE, PRESSURE_ALTITUDE};
+use crate::altitude::{
+    AltitudeReference, PLANE_ALT_ABOVE_GROUND, PLANE_ALTITUDE, PRESSURE_ALTITUDE,
+};
 use crate::flaps::MOVEMENT_VARIABLES;
 use crate::flight_path::{STICK_EVENTS, VERTICAL_SPEED};
 use crate::landing_gear::{AIRSPEED_MACH, GEAR_VARIABLES, SIM_ON_GROUND};
@@ -360,8 +362,10 @@ const TARGETS: InitialisationConfig = InitialisationConfig {
     flaps: None,
     landing_gear: None,
     pressure_altitude: None,
+    geometric_height: None,
     calibrated_airspeed: None,
     vertical_speed: None,
+    pitch: None,
     roll: None,
 };
 
@@ -630,8 +634,10 @@ fn a32nx_readiness_reads_ths_only_when_latest_submission_requests_it() {
         flaps: None,
         landing_gear: None,
         pressure_altitude: None,
+        geometric_height: None,
         calibrated_airspeed: None,
         vertical_speed: None,
+        pitch: None,
         roll: None,
     };
     simulator.queue_reads("L:A32NX_AIRFRAME_ZFW", [60000.0; 4]);
@@ -717,8 +723,10 @@ fn a32nx_readiness_propagates_configured_ths_read_failures() {
                     flaps: None,
                     landing_gear: None,
                     pressure_altitude: None,
+                    geometric_height: None,
                     calibrated_airspeed: None,
                     vertical_speed: None,
+                    pitch: None,
                     roll: None,
                 },
                 Duration::ZERO,
@@ -1165,8 +1173,10 @@ fn initialiser_construction_validates_configured_interfaces_before_commands() {
             flaps: Some(2),
             landing_gear: Some(LandingGear::Down),
             pressure_altitude: None,
+            geometric_height: None,
             calibrated_airspeed: None,
             vertical_speed: None,
+            pitch: None,
             roll: None,
         },
     ] {
@@ -1305,8 +1315,10 @@ fn resubmissions_replace_readiness_groups_only_after_success() {
         flaps: Some(2),
         landing_gear: Some(LandingGear::Down),
         pressure_altitude: None,
+        geometric_height: None,
         calibrated_airspeed: None,
         vertical_speed: None,
+        pitch: None,
         roll: None,
     };
     let replacement = InitialisationConfig {
@@ -2432,24 +2444,302 @@ fn last_write(simulator: &FakeSimulator, expected: &str) -> f64 {
 }
 
 #[test]
+fn pitch_setup_releases_only_after_attitude_readback_then_verifies_natural_pitch() {
+    let (fixture, mut runtime, simulator) =
+        flight_runtime("calibrated_airspeed = 133.0\npitch = 2.1");
+    observations(&simulator, CALIBRATED_AIRSPEED, [133.0; 2]);
+    observations(&simulator, VERTICAL_SPEED, [-656.0; 16]);
+    runtime.pre_update().unwrap();
+    runtime.pre_update().unwrap();
+    assert_eq!(last_write(&simulator.borrow(), PITCH), -2.1);
+    assert_eq!(last_write(&simulator.borrow(), PITCH_RATE), 0.0);
+    assert_eq!(last_write(&simulator.borrow(), AIRCRAFT_READY), 0.0);
+    assert_no_vertical_speed_io(&simulator);
+
+    observations(&simulator, PITCH, [-2.1]);
+    simulator.borrow_mut().time = duration(100.5);
+    runtime.pre_update().unwrap();
+    assert_eq!(last_write(&simulator.borrow(), AIRCRAFT_READY), 1.0);
+
+    for (now, pitch, rate) in [
+        (101.0, 1.0, 0.0),
+        (102.0, 1.0, 0.0),
+        (103.0, 2.1, 0.2),
+        (104.0, 2.1, 0.2),
+        (105.0, 2.1, 0.2),
+        (106.0, 2.1, 0.2),
+        (107.0, 2.1, 0.0),
+        (108.0, 2.1, 0.0),
+        (109.0, 2.1, 0.0),
+        (110.0, 2.1, 0.0),
+    ] {
+        observations(&simulator, PITCH, [-pitch]);
+        observations(&simulator, PITCH_RATE, [-rate]);
+        observations(&simulator, CALIBRATED_AIRSPEED, [133.0]);
+        simulator.borrow_mut().time = duration(now);
+        simulator.borrow_mut().clear_operations();
+        runtime.pre_update().unwrap();
+        assert_no_vertical_speed_io(&simulator);
+        for variable in [PITCH, PITCH_RATE, PLANE_ALTITUDE, CALIBRATED_AIRSPEED] {
+            assert!(!writes_to(&simulator, variable));
+        }
+        if now == 102.0 {
+            assert!(last_write(&simulator.borrow(), STICK_EVENTS[0]) < 0.0);
+        }
+        if now < 110.0 {
+            assert_no_telemetry(&fixture);
+        }
+    }
+    assert_eq!(fixture.telemetry_contents().lines().count(), 1);
+    runtime.stop().unwrap();
+}
+
+/// Verifies that selecting pitch bypasses the vertical-speed interface.
+fn assert_no_vertical_speed_io(simulator: &SimulatorHandle) {
+    assert!(
+        !simulator
+            .borrow()
+            .operations
+            .iter()
+            .any(|operation| matches!(
+                operation,
+                Operation::ValidateRead { variable, .. }
+                    | Operation::Read { variable, .. }
+                    | Operation::Write { variable, .. } if variable == VERTICAL_SPEED
+            ))
+    );
+}
+
+/// Supplies a frame with the selected height and a fixed terrain elevation.
+fn observe_pitch_approach(simulator: &SimulatorHandle, time: f64, height: f64) {
+    observations(simulator, PLANE_ALT_ABOVE_GROUND, [height]);
+    observations(simulator, PLANE_ALTITUDE, [height + 494.0]);
+    simulator.borrow_mut().time = duration(time);
+    simulator.borrow_mut().clear_operations();
+}
+
+/// Runs the reported configuration through its probe to final release.
+fn pitch_approach_fixture(rate: f64) -> (Fixture, Runtime, SimulatorHandle) {
+    let (fixture, mut runtime, simulator) = flight_runtime(
+        "zfw = 50388.0\ngw = 58022.0\ngwcg = 37.4\nflaps = 4\nlanding_gear = 'down'\n\
+         geometric_height = 505.0\ncalibrated_airspeed = 133.0\npitch = 0.2",
+    );
+    for (variable, target) in [
+        ("L:A32NX_AIRFRAME_ZFW", 50388.0),
+        ("L:A32NX_AIRFRAME_GW", 58022.0),
+        ("L:A32NX_AIRFRAME_GW_CG_PERCENT_MAC", 37.4),
+    ] {
+        observations(&simulator, variable, [target; 24]);
+    }
+    for variable in MOVEMENT_VARIABLES {
+        observations(&simulator, variable, [0.0; 24]);
+    }
+    for variable in GEAR_VARIABLES {
+        observations(&simulator, variable, [packed(DOWN, 3); 24]);
+    }
+    let probe_altitude = 505.0 + crate::flight_path::PITCH_PROBE_CLEARANCE;
+    observe_pitch_approach(&simulator, 100.0, probe_altitude);
+    observations(&simulator, CALIBRATED_AIRSPEED, [133.0; 48]);
+    observations(&simulator, PITCH, [-0.2; 24]);
+    runtime.pre_update().unwrap();
+    runtime.pre_update().unwrap();
+    assert!(!writes_to(&simulator, PLANE_ALTITUDE));
+
+    observe_pitch_approach(&simulator, 101.0, probe_altitude);
+    runtime.pre_update().unwrap();
+    assert_eq!(
+        last_write(&simulator.borrow(), PLANE_ALTITUDE),
+        probe_altitude + 494.0
+    );
+    assert_eq!(last_write(&simulator.borrow(), AIRCRAFT_READY), 1.0);
+
+    for time in 102..=109 {
+        let time = f64::from(time);
+        observe_pitch_approach(&simulator, time, probe_altitude + rate * (time - 101.0));
+        runtime.pre_update().unwrap();
+        assert!(!writes_to(&simulator, PLANE_ALTITUDE));
+        assert_no_vertical_speed_io(&simulator);
+        assert_no_telemetry(&fixture);
+    }
+    observe_pitch_approach(&simulator, 110.0, probe_altitude + rate * 9.0);
+    runtime.pre_update().unwrap();
+    assert_eq!(last_write(&simulator.borrow(), AIRCRAFT_READY), 0.0);
+    assert!(!writes_to(&simulator, PLANE_ALTITUDE));
+
+    observe_pitch_approach(&simulator, 111.0, probe_altitude + rate * 9.0);
+    runtime.pre_update().unwrap();
+    assert!(writes_to(&simulator, PLANE_ALTITUDE));
+    assert!(!writes_to(&simulator, CALIBRATED_AIRSPEED));
+    for event in THROTTLE_EVENTS {
+        assert!(!writes_to(&simulator, event));
+    }
+    // Five seconds to verify stability plus a five-second margin.
+    let seed = 505.0 - rate * 10.0;
+    observe_pitch_approach(&simulator, 122.0, seed);
+    runtime.pre_update().unwrap();
+    assert_eq!(
+        last_write(&simulator.borrow(), PLANE_ALTITUDE),
+        seed + 494.0
+    );
+    assert_eq!(last_write(&simulator.borrow(), AIRCRAFT_READY), 1.0);
+    assert_no_telemetry(&fixture);
+    (fixture, runtime, simulator)
+}
+
+#[test]
+fn measured_pitch_approach_crosses_the_target_after_stabilising() {
+    for rate in [-16.0_f64, 10.0] {
+        let (fixture, mut runtime, simulator) = pitch_approach_fixture(rate);
+        for time in 123..=130 {
+            let time = f64::from(time);
+            observe_pitch_approach(&simulator, time, 505.0 + rate * (time - 132.0));
+            runtime.pre_update().unwrap();
+            assert!(!writes_to(&simulator, PLANE_ALTITUDE));
+            assert_no_vertical_speed_io(&simulator);
+            assert_no_telemetry(&fixture);
+        }
+        observe_pitch_approach(&simulator, 133.5, 505.0 + rate * 1.5);
+        runtime.pre_update().unwrap();
+        assert_eq!(fixture.telemetry_contents().lines().count(), 1);
+        runtime.stop().unwrap();
+    }
+}
+
+#[test]
+fn pitch_descent_reports_a_missed_altitude_if_stability_is_late() {
+    let (fixture, mut runtime, simulator) = pitch_approach_fixture(-16.0);
+    for (now, height) in [(123.0, 520.0), (124.0, 494.0)] {
+        observe_pitch_approach(&simulator, now, height);
+        runtime.pre_update().unwrap();
+        assert_no_telemetry(&fixture);
+    }
+
+    observe_pitch_approach(&simulator, 125.0, 480.0);
+    let error = runtime.pre_update().unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<InitialisationError>(),
+        Some(InitialisationError::MissedPitchPlaybackAltitude {
+            field: "geometric_height",
+            target: 505.0,
+            current: 480.0,
+            pitch: 0.2,
+        })
+    ));
+    assert_eq!(last_write(&simulator.borrow(), ARMED_VARIABLE), 0.0);
+    assert_no_telemetry(&fixture);
+}
+
+#[test]
+fn pitch_setup_aborts_on_ground_contact_before_issuing_more_thrust() {
+    let (fixture, mut runtime, simulator) =
+        flight_runtime("pitch = 0.2\ncalibrated_airspeed = 133.0");
+    observations(&simulator, PITCH, [-0.2; 3]);
+    observations(&simulator, CALIBRATED_AIRSPEED, [133.0; 3]);
+    runtime.pre_update().unwrap();
+    runtime.pre_update().unwrap();
+    simulator.borrow_mut().time = duration(101.0);
+    runtime.pre_update().unwrap();
+    assert!(writes_to(&simulator, STICK_EVENTS[0]));
+
+    observations(&simulator, SIM_ON_GROUND, [1.0]);
+    simulator.borrow_mut().time = duration(102.0);
+    simulator.borrow_mut().clear_operations();
+    let error = runtime.pre_update().unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<InitialisationError>(),
+        Some(InitialisationError::GroundContactDuringPitchSetup)
+    ));
+    for event in THROTTLE_EVENTS {
+        assert!(!writes_to(&simulator, event));
+    }
+    for event in STICK_EVENTS {
+        assert_eq!(last_write(&simulator.borrow(), event), 0.0);
+    }
+    assert_eq!(last_write(&simulator.borrow(), ARMED_VARIABLE), 0.0);
+    assert_no_telemetry(&fixture);
+}
+
+#[test]
+fn pitch_timeout_reports_the_unsettled_attitude_without_a_vertical_speed_check() {
+    let (fixture, mut runtime, simulator) = flight_runtime("pitch = -2.0");
+    observations(&simulator, PITCH, [2.0]);
+    runtime.pre_update().unwrap();
+    runtime.pre_update().unwrap();
+    assert_eq!(last_write(&simulator.borrow(), PITCH), 2.0);
+    assert_eq!(last_write(&simulator.borrow(), AIRCRAFT_READY), 1.0);
+    for now in [101.0, 102.0] {
+        observations(&simulator, PITCH, [0.0]);
+        simulator.borrow_mut().time = duration(now);
+        runtime.pre_update().unwrap();
+    }
+    observations(&simulator, PITCH, [1.0]);
+    simulator.borrow_mut().time = duration(160.0);
+    let error = runtime.pre_update().unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<InitialisationError>(),
+        Some(InitialisationError::Timeout { pending, details, .. })
+            if pending == &["pitch"]
+                && details.contains("pitch: target=-2.0000 deg, current=-1.0000 deg")
+                && !details.contains("vertical_speed")
+    ));
+    assert_no_vertical_speed_io(&simulator);
+    assert_eq!(last_write(&simulator.borrow(), STICK_EVENTS[0]), 0.0);
+    assert_eq!(last_write(&simulator.borrow(), ARMED_VARIABLE), 0.0);
+    assert_no_telemetry(&fixture);
+}
+
+#[test]
 fn level_climb_and_descent_settle_naturally_and_start_playback_at_requested_altitude() {
+    assert_playback_at_requested_altitude(AltitudeReference::Pressure);
+    assert_playback_at_requested_altitude(AltitudeReference::Geometric);
+}
+
+/// Exercises level, climbing and descending playback in the selected altitude reference.
+fn assert_playback_at_requested_altitude(reference: AltitudeReference) {
+    let field = reference.field();
+    let plane_offset = if reference == AltitudeReference::Pressure {
+        500.0
+    } else {
+        1500.0
+    };
     for vertical_speed in [0.0, 1000.0, -1000.0] {
         let (fixture, mut runtime, simulator) = flight_runtime(&format!(
-            "pressure_altitude = 10000.0\ncalibrated_airspeed = 250.0\nvertical_speed = {vertical_speed}\nths = 1.0"
+            "{field} = 10000.0\ncalibrated_airspeed = 250.0\nvertical_speed = {vertical_speed}\nths = 1.0"
         ));
         let seed = 10000.0 - vertical_speed;
-        observations(&simulator, PRESSURE_ALTITUDE, [seed]);
-        observations(&simulator, PLANE_ALTITUDE, [seed + 500.0]);
+        observations(&simulator, PRESSURE_ALTITUDE, [seed + plane_offset - 500.0]);
+        observations(&simulator, PLANE_ALTITUDE, [seed + plane_offset]);
+        observations(
+            &simulator,
+            PLANE_ALT_ABOVE_GROUND,
+            [seed + plane_offset - 1500.0],
+        );
         observations(&simulator, CALIBRATED_AIRSPEED, [250.0]);
         runtime.pre_update().unwrap();
         runtime.pre_update().unwrap();
         assert_eq!(last_write(&simulator.borrow(), AIRCRAFT_READY), 1.0);
+        assert_eq!(
+            last_write(&simulator.borrow(), PLANE_ALTITUDE),
+            seed + plane_offset
+        );
+        if reference == AltitudeReference::Geometric {
+            assert_no_pressure_altitude_io(&simulator);
+        }
         let mut playback = false;
         for tick in 1..=130 {
             let elapsed = f64::from(tick) * 0.5;
             let height = seed + vertical_speed * elapsed / 60.0;
-            observations(&simulator, PRESSURE_ALTITUDE, [height]);
-            observations(&simulator, PLANE_ALTITUDE, [height + 500.0]);
+            observations(
+                &simulator,
+                PRESSURE_ALTITUDE,
+                [height + plane_offset - 500.0],
+            );
+            observations(&simulator, PLANE_ALTITUDE, [height + plane_offset]);
+            observations(
+                &simulator,
+                PLANE_ALT_ABOVE_GROUND,
+                [height + plane_offset - 1500.0],
+            );
             observations(&simulator, CALIBRATED_AIRSPEED, [250.0]);
             observations(&simulator, VERTICAL_SPEED, [vertical_speed]);
             // Natural pitch and trim differ from their repositioning seeds.
@@ -2458,6 +2748,9 @@ fn level_climb_and_descent_settle_naturally_and_start_playback_at_requested_alti
             simulator.borrow_mut().time = duration(100.0 + elapsed);
             simulator.borrow_mut().clear_operations();
             runtime.pre_update().unwrap();
+            if reference == AltitudeReference::Geometric {
+                assert_no_pressure_altitude_io(&simulator);
+            }
             assert_eq!(simulator.borrow().operations.iter().filter(|operation|
                 matches!(operation, Operation::Read { variable, .. } if variable == VERTICAL_SPEED)
             ).count(), 1);
@@ -2496,6 +2789,63 @@ fn level_climb_and_descent_settle_naturally_and_start_playback_at_requested_alti
         assert!(!writes_to(&simulator, THROTTLE_EVENTS[0]));
         assert_eq!(fixture.telemetry_contents().lines().count(), 2);
     }
+}
+
+/// Confirms geometric setup never validates, reads or writes pressure altitude.
+fn assert_no_pressure_altitude_io(simulator: &SimulatorHandle) {
+    assert!(
+        !simulator
+            .borrow()
+            .operations
+            .iter()
+            .any(|operation| matches!(
+                operation,
+                Operation::ValidateRead { variable, .. }
+                    | Operation::Read { variable, .. }
+                    | Operation::Write { variable, .. } if variable == PRESSURE_ALTITUDE
+            ))
+    );
+}
+
+#[test]
+fn geometric_height_ramps_from_readback_and_reports_its_own_timeout() {
+    let (fixture, mut runtime, simulator) = flight_runtime("geometric_height = 10000.0");
+    // The plane altitude already equals the target, over ground at 2,000 ft.
+    observations(&simulator, PLANE_ALT_ABOVE_GROUND, [8000.0; 2]);
+    observations(&simulator, PLANE_ALTITUDE, [10000.0; 2]);
+    observations(&simulator, PRESSURE_ALTITUDE, [9500.0; 3]);
+    runtime.pre_update().unwrap();
+    runtime.pre_update().unwrap();
+    assert_eq!(last_write(&simulator.borrow(), PLANE_ALTITUDE), 10000.0);
+
+    simulator.borrow_mut().time = duration(101.0);
+    runtime.pre_update().unwrap();
+    assert_eq!(last_write(&simulator.borrow(), PLANE_ALTITUDE), 10500.0);
+    assert!(!writes_to(&simulator, PLANE_ALT_ABOVE_GROUND));
+    assert!(
+        simulator
+            .borrow()
+            .write_units
+            .iter()
+            .any(|(variable, unit)| {
+                variable == PLANE_ALTITUDE && unit.as_deref() == Some("feet")
+            })
+    );
+    assert_no_telemetry(&fixture);
+
+    observations(&simulator, PLANE_ALT_ABOVE_GROUND, [8500.0]);
+    simulator.borrow_mut().time = duration(166.0);
+    let error = runtime.pre_update().unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<InitialisationError>(),
+        Some(InitialisationError::Timeout { timeout, pending, details, .. })
+            if *timeout == duration(66.0)
+                && pending == &["geometric_height", "vertical_speed"]
+                && details.contains("geometric_height: target=10000.0000 feet, current=8500.0000 feet")
+    ));
+    assert_no_pressure_altitude_io(&simulator);
+    assert_eq!(last_write(&simulator.borrow(), ARMED_VARIABLE), 0.0);
+    assert_no_telemetry(&fixture);
 }
 
 #[test]
@@ -2865,23 +3215,30 @@ fn partial_sidestick_failure_releases_both_channels_and_retries_failed_release_i
 
 #[test]
 fn missing_the_playback_altitude_while_unsettled_fails_and_releases_sidesticks() {
-    let (fixture, mut runtime, simulator) =
-        flight_runtime("pressure_altitude = 10000.0\nvertical_speed = 1000.0");
-    observations(&simulator, PRESSURE_ALTITUDE, [9000.0]);
-    runtime.pre_update().unwrap();
-    runtime.pre_update().unwrap();
-    observations(&simulator, PRESSURE_ALTITUDE, [10050.0]);
-    observations(&simulator, VERTICAL_SPEED, [500.0]);
-    simulator.borrow_mut().time = duration(101.0);
-    let error = runtime.pre_update().unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<InitialisationError>(),
-        Some(InitialisationError::MissedPlaybackAltitude { .. })
-    ));
-    for event in STICK_EVENTS {
-        assert_eq!(last_write(&simulator.borrow(), event), 0.0);
+    for reference in [AltitudeReference::Pressure, AltitudeReference::Geometric] {
+        let field = reference.field();
+        let (fixture, mut runtime, simulator) =
+            flight_runtime(&format!("{field} = 10000.0\nvertical_speed = 1000.0"));
+        observations(&simulator, reference.variable(), [9000.0]);
+        runtime.pre_update().unwrap();
+        runtime.pre_update().unwrap();
+        observations(&simulator, reference.variable(), [10050.0]);
+        observations(&simulator, VERTICAL_SPEED, [500.0]);
+        simulator.borrow_mut().time = duration(101.0);
+        let error = runtime.pre_update().unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<InitialisationError>(),
+            Some(InitialisationError::MissedPlaybackAltitude { field: actual, .. })
+                if *actual == field
+        ));
+        if reference == AltitudeReference::Geometric {
+            assert_no_pressure_altitude_io(&simulator);
+        }
+        for event in STICK_EVENTS {
+            assert_eq!(last_write(&simulator.borrow(), event), 0.0);
+        }
+        assert_no_telemetry(&fixture);
     }
-    assert_no_telemetry(&fixture);
 }
 
 #[test]
@@ -3190,6 +3547,7 @@ fn timeout_diagnostics_omit_inclusive_tolerances_and_wrap_roll_like_readiness() 
         pressure_altitude: Some(10000.0),
         calibrated_airspeed: Some(250.0),
         vertical_speed: None,
+        pitch: None,
         roll: Some(180.0),
         ..InitialisationConfig::default()
     };
@@ -3333,7 +3691,7 @@ fn altitude_ramps_in_both_directions_using_irregular_elapsed_simulator_time() {
             assert!((demand - (expected + 300.0)).abs() < 1e-8);
             actual = demand - 300.0;
         }
-        assert!(aircraft.pressure_altitude.unwrap().is_ready(target));
+        assert!(aircraft.altitude.unwrap().is_ready(target));
     }
 }
 
@@ -3387,8 +3745,9 @@ fn altitude_arrival_eases_to_zero_in_both_directions_without_overshoot() {
         ] {
             observations(&simulator, PRESSURE_ALTITUDE, [actual]);
             observations(&simulator, PLANE_ALTITUDE, [actual + 300.0]);
-            let control = crate::altitude::A32nxPressureAltitude::prepare(
+            let control = crate::altitude::A32nxAltitude::prepare(
                 &mut *simulator.borrow_mut(),
+                AltitudeReference::Pressure,
                 target,
                 duration(100.0 + elapsed),
                 previous,
@@ -3456,8 +3815,9 @@ fn pressure_readback_spikes_cannot_reverse_or_interrupt_the_mid_altitude_ramp() 
             observations(&simulator, PRESSURE_ALTITUDE, [geometric - 500.0 + noise]);
             observations(&simulator, PLANE_ALTITUDE, [geometric]);
             simulator.borrow_mut().clear_operations();
-            let control = crate::altitude::A32nxPressureAltitude::prepare(
+            let control = crate::altitude::A32nxAltitude::prepare(
                 &mut *simulator.borrow_mut(),
+                AltitudeReference::Pressure,
                 target,
                 duration(100.0 + f64::from(frame) * dt),
                 previous,
@@ -3555,8 +3915,9 @@ fn smoothing_pressure_feedback_does_not_hide_an_unready_raw_altitude() {
     let target = 13000.0;
     observations(&simulator, PRESSURE_ALTITUDE, [target]);
     observations(&simulator, PLANE_ALTITUDE, [target + 500.0]);
-    let initial = crate::altitude::A32nxPressureAltitude::prepare(
+    let initial = crate::altitude::A32nxAltitude::prepare(
         &mut *simulator.borrow_mut(),
+        AltitudeReference::Pressure,
         target,
         duration(100.0),
         None,
@@ -3565,8 +3926,9 @@ fn smoothing_pressure_feedback_does_not_hide_an_unready_raw_altitude() {
     assert!(initial.ready_for_release());
     observations(&simulator, PRESSURE_ALTITUDE, [target + 25.0]);
     observations(&simulator, PLANE_ALTITUDE, [target + 500.0]);
-    let control = crate::altitude::A32nxPressureAltitude::prepare(
+    let control = crate::altitude::A32nxAltitude::prepare(
         &mut *simulator.borrow_mut(),
+        AltitudeReference::Pressure,
         target,
         duration(100.017),
         Some(initial),
@@ -4426,13 +4788,13 @@ fn throttle_feedback_obeys_rate_limits_and_never_commands_below_idle() {
     let mut now = 100.5;
     let mut observed = 230.0;
     assert!(!speed_step(&mut aircraft, &simulator, now, observed));
-    for tick in 1..=5 {
+    for _ in 0..16 {
         now += 1.0;
         observed -= 1.0;
         assert!(!speed_step(&mut aircraft, &simulator, now, observed));
         let command = last_write(&simulator.borrow(), THROTTLE_EVENTS[0]);
-        assert_eq!(command, (IDLE_AXIS + f64::from(tick) * 8192.0).min(16384.0));
-        assert!((command - previous).abs() <= 8192.0 + 1.0);
+        assert!((0.0..=8192.0 + 1.0).contains(&(command - previous)));
+        assert!((IDLE_AXIS..=16384.0).contains(&command));
         assert_eq!(last_write(&simulator.borrow(), THROTTLE_EVENTS[1]), command);
         assert!(!writes_to(&simulator, CALIBRATED_AIRSPEED));
         previous = command;
@@ -4591,24 +4953,29 @@ fn completed_speed_ramps_recover_speed_errors_with_thrust_and_never_resume_ias_w
             assert!(!speed_step(&mut aircraft, &simulator, now, 240.0));
             assert!(!writes_to(&simulator, CALIBRATED_AIRSPEED));
         }
-        let previous = last_write(&simulator.borrow(), THROTTLE_EVENTS[0]);
-        assert!(!speed_step(&mut aircraft, &simulator, 106.5, initial));
         let direction = (250.0 - initial).signum();
+        let disturbed_speed = initial - 2.0 * direction;
+        let previous = last_write(&simulator.borrow(), THROTTLE_EVENTS[0]);
+        assert!(!speed_step(
+            &mut aircraft,
+            &simulator,
+            106.5,
+            disturbed_speed
+        ));
         let command = last_write(&simulator.borrow(), THROTTLE_EVENTS[0]);
         assert_eq!((command - previous).signum(), direction);
         assert_eq!(last_write(&simulator.borrow(), THROTTLE_EVENTS[1]), command);
         assert!(!writes_to(&simulator, CALIBRATED_AIRSPEED));
 
-        // Zero drift or small acceleration toward target still needs thrust correction.
+        // Subsequent corrections account for the previous command's pending response.
         assert!(!speed_step(
             &mut aircraft,
             &simulator,
             107.5,
-            initial + direction * 0.25,
+            disturbed_speed + direction * 0.25,
         ));
         assert!(!writes_to(&simulator, CALIBRATED_AIRSPEED));
         let next_command = last_write(&simulator.borrow(), THROTTLE_EVENTS[0]);
-        assert_eq!((next_command - command).signum(), direction);
         assert!((next_command - command).abs() <= 8192.0);
     }
 }
@@ -4846,11 +5213,11 @@ fn completed_speed_ramp_keeps_correcting_ias_until_computers_are_released() {
 }
 
 #[test]
-fn throttle_reduction_starts_below_target_and_quickens_for_large_speed_errors() {
-    for (observed, drift, minimum_reduction) in [
-        (280.235, 0.4778, 400.0),
-        (284.322, 0.3657, 1500.0),
-        (286.884, 0.4867, 3500.0),
+fn throttle_reduction_starts_below_target_and_is_bounded_near_capture() {
+    for (observed, drift, maximum_reduction) in [
+        (280.235, 0.4778, 8192.0),
+        (284.322, 0.3657, 3072.0),
+        (286.884, 0.4867, 2048.0),
     ] {
         let (_, _, simulator) = flight_runtime("calibrated_airspeed = 287.0");
         let targets = InitialisationConfig {
@@ -4870,7 +5237,7 @@ fn throttle_reduction_starts_below_target_and_quickens_for_large_speed_errors() 
             .submit(&mut *simulator.borrow_mut(), targets, duration(100.5))
             .unwrap();
         let mut now = 100.5;
-        for _ in 0..256 {
+        for _ in 0..512 {
             now += 2.0;
             observations(&simulator, CALIBRATED_AIRSPEED, [baseline]);
             simulator.borrow_mut().clear_operations();
@@ -4887,7 +5254,8 @@ fn throttle_reduction_starts_below_target_and_quickens_for_large_speed_errors() 
             .submit(&mut *simulator.borrow_mut(), targets, duration(now + 2.0))
             .unwrap();
         for event in THROTTLE_EVENTS {
-            assert!(last_write(&simulator.borrow(), event) <= 16384.0 - minimum_reduction);
+            let reduction = 16384.0 - last_write(&simulator.borrow(), event);
+            assert!((1.0..=maximum_reduction).contains(&reduction));
         }
     }
 }
@@ -4912,6 +5280,153 @@ fn overspeed_deceleration_does_not_trigger_the_fast_thrust_increase() {
         assert!((0.0..=1024.0).contains(&increase));
     }
     assert!(!writes_to(&simulator, CALIBRATED_AIRSPEED));
+}
+
+#[test]
+fn descent_with_delayed_thrust_captures_speed_before_crossing_geometric_height() {
+    let (fixture, mut runtime, simulator) = flight_runtime(
+        "geometric_height = 505.0\ncalibrated_airspeed = 133.0\nvertical_speed = -656.0",
+    );
+    let mut height = 1161.0;
+    observations(&simulator, PLANE_ALT_ABOVE_GROUND, [height]);
+    observations(&simulator, PLANE_ALTITUDE, [height + 494.0]);
+    observations(&simulator, CALIBRATED_AIRSPEED, [133.0]);
+    runtime.pre_update().unwrap();
+    runtime.pre_update().unwrap();
+    assert_eq!(last_write(&simulator.borrow(), AIRCRAFT_READY), 1.0);
+
+    let mut elapsed: f64 = 0.0;
+    let mut speed = 131.5;
+    let mut command = IDLE_AXIS;
+    let mut effective_axis = command;
+    let mut engine_axis = command;
+    let mut pending_commands = VecDeque::new();
+    let mut fixed_since = 0.0;
+    // Approximate the logged response with a short dead time and a lag.
+    // Supply a descent with a small vertical-speed disturbance as thrust changes.
+    for step in 0..1600 {
+        let dt = [0.017, 0.043, 0.071, 0.029][step % 4];
+        elapsed += dt;
+        while pending_commands
+            .front()
+            .is_some_and(|(apply_at, _)| *apply_at <= elapsed)
+        {
+            effective_axis = pending_commands.pop_front().unwrap().1;
+        }
+        engine_axis += (effective_axis - engine_axis) * (1.0 - (-dt / 0.5_f64).exp());
+        let acceleration = (0.0005 * (engine_axis + 4300.0)).max(-0.9);
+        speed += acceleration * dt;
+        let vertical_speed = -656.0 + 40.0 * acceleration;
+        height += vertical_speed * dt / 60.0;
+        observations(&simulator, PLANE_ALT_ABOVE_GROUND, [height]);
+        observations(&simulator, PLANE_ALTITUDE, [height + 494.0]);
+        observations(&simulator, CALIBRATED_AIRSPEED, [speed]);
+        observations(&simulator, VERTICAL_SPEED, [vertical_speed]);
+        simulator.borrow_mut().time = duration(100.0 + elapsed);
+        simulator.borrow_mut().clear_operations();
+        runtime.pre_update().unwrap();
+        assert!(!writes_to(&simulator, CALIBRATED_AIRSPEED));
+        if writes_to(&simulator, THROTTLE_EVENTS[0]) {
+            let next = last_write(&simulator.borrow(), THROTTLE_EVENTS[0]);
+            if command != next {
+                command = next;
+                pending_commands.push_back((elapsed + 1.25, command));
+                fixed_since = elapsed;
+            }
+        }
+        if fixture.directory.read_dir().unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("telemetry_")
+        }) {
+            assert!((height - 505.0).abs() <= 10.0);
+            assert!((speed - 133.0).abs() <= 1.0);
+            assert!((vertical_speed + 656.0).abs() <= 50.0);
+            assert!(elapsed - fixed_since >= 3.0);
+            runtime.stop().unwrap();
+            return;
+        }
+    }
+    panic!("descent did not start playback");
+}
+
+#[test]
+fn approach_speed_settles_without_repeated_idle_to_maximum_throttle_reversals() {
+    let target = 133.0;
+    for (engine_lag, acceleration_per_axis, equilibrium) in
+        [(3.5_f64, 0.00065, 0.0), (4.0, 0.00085, 2000.0)]
+    {
+        let (_, _, simulator) = flight_runtime("calibrated_airspeed = 133.0");
+        let targets = InitialisationConfig {
+            calibrated_airspeed: Some(target),
+            ..InitialisationConfig::default()
+        };
+        let mut aircraft = A32nxInitialiser::default();
+        observations(&simulator, CALIBRATED_AIRSPEED, [target]);
+        aircraft
+            .submit(&mut *simulator.borrow_mut(), targets, duration(100.0))
+            .unwrap();
+
+        let mut elapsed: f64 = 0.0;
+        let mut speed = 131.5;
+        let mut command = IDLE_AXIS;
+        let mut engine_axis = command;
+        let mut fixed_since = 0.0;
+        let mut peak_speed = speed;
+        let mut stops_reached = 0;
+        let mut ready = false;
+        // Synthetic engine lag and a release disturbance exercise the controller
+        // near approach speed without assuming the simulator's exact dynamics.
+        for step in 0..2000 {
+            let dt = [0.017, 0.043, 0.071, 0.029][step % 4];
+            elapsed += dt;
+            engine_axis += (command - engine_axis) * (1.0 - (-dt / engine_lag).exp());
+            let acceleration = (acceleration_per_axis * (engine_axis - equilibrium)).max(-1.2);
+            let release_disturbance = -0.7 * (elapsed * 0.7).sin() * (-elapsed / 12.0).exp();
+            speed += (acceleration + release_disturbance) * dt;
+            peak_speed = peak_speed.max(speed);
+            observations(&simulator, CALIBRATED_AIRSPEED, [speed]);
+            simulator.borrow_mut().clear_operations();
+            aircraft
+                .submit(
+                    &mut *simulator.borrow_mut(),
+                    targets,
+                    duration(100.0 + elapsed),
+                )
+                .unwrap();
+            assert!(!writes_to(&simulator, CALIBRATED_AIRSPEED));
+            if writes_to(&simulator, THROTTLE_EVENTS[0]) {
+                let next = last_write(&simulator.borrow(), THROTTLE_EVENTS[0]);
+                if command != next {
+                    if next == 16384.0 || next == IDLE_AXIS {
+                        stops_reached += 1;
+                    }
+                    fixed_since = elapsed;
+                }
+                command = next;
+                assert_eq!(command, last_write(&simulator.borrow(), THROTTLE_EVENTS[1]));
+            }
+            ready = aircraft
+                .is_ready(&mut *simulator.borrow_mut(), targets)
+                .unwrap();
+            if ready || elapsed >= 60.0 {
+                break;
+            }
+        }
+        assert!(
+            ready,
+            "did not settle with {engine_lag} s engine lag: speed={speed}, axis={command}"
+        );
+        assert!(peak_speed <= target + 3.0, "overshot to {peak_speed} kt");
+        assert!(
+            stops_reached <= 1,
+            "hit the throttle stops {stops_reached} times"
+        );
+        assert!((speed - target).abs() <= 1.0);
+        assert!(elapsed - fixed_since >= 3.0);
+    }
 }
 
 #[test]
@@ -5126,8 +5641,9 @@ fn invalid_flight_condition_targets_are_rejected_before_simulator_io() {
         for value in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let mut simulator = FakeSimulator::new(Duration::ZERO);
             let error = if field == "pressure_altitude" {
-                crate::altitude::A32nxPressureAltitude::prepare(
+                crate::altitude::A32nxAltitude::prepare(
                     &mut simulator,
+                    AltitudeReference::Pressure,
                     value,
                     Duration::ZERO,
                     None,

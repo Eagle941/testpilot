@@ -34,9 +34,9 @@ mod ths;
 mod runtime_tests;
 
 use airspeed::A32nxAirspeed;
-use altitude::A32nxPressureAltitude;
+use altitude::{A32nxAltitude, AltitudeReference};
 use flaps::A32nxFlaps;
-use flight_path::A32nxFlightPath;
+use flight_path::{A32nxFlightPath, PitchApproach, PitchProbe};
 use landing_gear::A32nxLandingGear;
 use loading::A32nxLoading;
 use orientation::{
@@ -73,6 +73,17 @@ enum SetupStage {
     Stabilising,
 }
 
+/// Measures and then captures a playback altitude using a configured pitch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PitchAltitudeSetup {
+    /// Captures the steady altitude trend after the first release.
+    Measuring(PitchProbe),
+    /// A calculated approach awaiting the final altitude ramp and release.
+    Planned(PitchApproach),
+    /// The aircraft is flying towards the playback altitude.
+    Capturing(PitchApproach),
+}
+
 /// A32NX detection, loading submission and configured actual-state readback.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct A32nxInitialiser {
@@ -90,9 +101,9 @@ pub struct A32nxInitialiser {
     flaps: Option<A32nxFlaps>,
     /// Prepared landing gear command from the latest successful submission.
     landing_gear: Option<A32nxLandingGear>,
-    /// Current update's pressure-altitude observation and correction.
-    pressure_altitude: Option<A32nxPressureAltitude>,
-    /// Fixed pitch seed and its pre-write observations, enabled only for flight setup.
+    /// Current update's altitude observation and repositioning demand.
+    altitude: Option<A32nxAltitude>,
+    /// Pitch seed and its pre-write observations, enabled only for flight setup.
     pitch: Option<A32nxPitch>,
     /// Configured or default bank target and its pre-write observations.
     bank: Option<A32nxRoll>,
@@ -100,12 +111,12 @@ pub struct A32nxInitialiser {
     calibrated_airspeed: Option<A32nxAirspeed>,
     /// Natural-flight feedback, present only after the repositioning writes stop.
     flight_path: Option<A32nxFlightPath>,
+    /// Automatic approach planning for a run with both pitch and altitude targets.
+    pitch_altitude_setup: Option<PitchAltitudeSetup>,
     /// Each temporary sidestick channel remains owned until its neutral release succeeds.
     stick_channels: [bool; 2],
     /// Fixed allowance for natural climb/descent before reaching the playback altitude.
     flight_path_lead: f64,
-    /// Effective vertical-speed target, including the zero default for flight setup.
-    flight_vertical_speed: Option<f64>,
     /// Gear selection confirmed by the latest completed readiness observation.
     ready_gear: Option<LandingGear>,
 }
@@ -118,6 +129,11 @@ impl A32nxInitialiser {
         now: Duration,
         previous: &Self,
     ) -> Result<Self, InitialisationError> {
+        let pitch_stabilising =
+            previous.stage == SetupStage::Stabilising && targets.pitch.is_some();
+        if pitch_stabilising && landing_gear::read_on_ground(simulator)? {
+            return Err(InitialisationError::GroundContactDuringPitchSetup);
+        }
         if targets.landing_gear == Some(LandingGear::Down)
             && let Some(target) = targets.calibrated_airspeed
             && target > 280.0
@@ -130,15 +146,20 @@ impl A32nxInitialiser {
         let gear_pending =
             targets.landing_gear.is_some() && targets.landing_gear != previous.ready_gear;
         let flight_setup = targets.has_flight_conditions();
+        let vertical_speed_target = targets
+            .pitch
+            .is_none()
+            .then_some(targets.vertical_speed.unwrap_or(0.0));
         if flight_setup && previous.stage == SetupStage::NotStarted {
-            A32nxFlightPath::validate(simulator, targets.vertical_speed.unwrap_or(0.0))?;
+            A32nxFlightPath::validate(simulator, vertical_speed_target)?;
         }
-        let reposition_altitude = targets
-            .pressure_altitude
-            .map(|target| {
-                A32nxFlightPath::reposition_altitude(target, targets.vertical_speed.unwrap_or(0.0))
-            })
-            .transpose()?;
+        let altitude = AltitudeReference::configured(targets);
+        let pitch_approach = targets.pitch.is_some() && altitude.is_some();
+        let final_reposition = previous.stage == SetupStage::Repositioning
+            && matches!(
+                previous.pitch_altitude_setup,
+                Some(PitchAltitudeSetup::Planned(_))
+            );
         let mut next = Self {
             stage: previous.stage,
             previous_developer_state: previous.previous_developer_state,
@@ -166,60 +187,75 @@ impl A32nxInitialiser {
                 .transpose()?,
             landing_gear: targets
                 .landing_gear
-                .map(|target| A32nxLandingGear::prepare(simulator, target))
+                .map(|target| A32nxLandingGear::prepare(simulator, target, pitch_stabilising))
                 .transpose()?,
             pitch: flight_setup
-                .then(|| A32nxPitch::new(simulator))
+                .then(|| A32nxPitch::new(simulator, targets.pitch.unwrap_or(0.0)))
                 .transpose()?,
             bank: targets
                 .roll
                 .or(flight_setup.then_some(0.0))
                 .map(|target| A32nxRoll::new(simulator, target))
                 .transpose()?,
-            pressure_altitude: reposition_altitude
-                .map(|target| {
-                    A32nxPressureAltitude::prepare(
+            altitude: altitude
+                .map(|(reference, target)| {
+                    let seed = match previous.pitch_altitude_setup {
+                        Some(
+                            PitchAltitudeSetup::Planned(plan) | PitchAltitudeSetup::Capturing(plan),
+                        ) => plan.seed,
+                        _ if pitch_approach => target + flight_path::PITCH_PROBE_CLEARANCE,
+                        _ => A32nxFlightPath::reposition_altitude(
+                            target,
+                            vertical_speed_target.unwrap_or(0.0),
+                        )?,
+                    };
+                    A32nxAltitude::prepare(
                         simulator,
-                        target,
+                        reference,
+                        seed,
                         now,
                         previous
-                            .pressure_altitude
+                            .altitude
                             .filter(|_| previous.stage != SetupStage::Loading),
                     )
                 })
                 .transpose()?,
             flight_path: previous.flight_path,
+            pitch_altitude_setup: previous.pitch_altitude_setup,
             stick_channels: previous.stick_channels,
-            flight_path_lead: if targets.pressure_altitude.is_some()
-                && targets.vertical_speed.unwrap_or(0.0) != 0.0
-            {
+            flight_path_lead: if pitch_approach {
+                flight_path::PITCH_APPROACH_ALLOWANCE
+            } else if altitude.is_some() && previous.altitude_direction(targets) != 0.0 {
                 flight_path::ALTITUDE_LEAD_SECONDS
             } else {
                 0.0
             },
-            flight_vertical_speed: flight_setup.then_some(targets.vertical_speed.unwrap_or(0.0)),
-            calibrated_airspeed: targets
-                .calibrated_airspeed
-                .map(|target| {
-                    A32nxAirspeed::prepare(
-                        simulator,
-                        target,
-                        now,
-                        previous
-                            .calibrated_airspeed
-                            .filter(|_| previous.stage != SetupStage::Loading),
-                        gear_pending,
-                    )
-                })
-                .transpose()?,
+            calibrated_airspeed: if final_reposition {
+                previous.calibrated_airspeed
+            } else {
+                targets
+                    .calibrated_airspeed
+                    .map(|target| {
+                        A32nxAirspeed::prepare(
+                            simulator,
+                            target,
+                            now,
+                            previous
+                                .calibrated_airspeed
+                                .filter(|_| previous.stage != SetupStage::Loading),
+                            gear_pending,
+                        )
+                    })
+                    .transpose()?
+            },
             ready_gear: previous
                 .ready_gear
                 .filter(|gear| Some(*gear) == targets.landing_gear),
         };
-        // Speed setup observes VS even during repositioning. Otherwise it is needed
-        // only for natural-flight feedback; keep one pre-write sample per update.
-        let vertical_speed = if targets.calibrated_airspeed.is_some()
-            || previous.stage == SetupStage::Stabilising && flight_setup
+        // Keep one pre-write sample for vertical-speed setup only.
+        let vertical_speed = if vertical_speed_target.is_some()
+            && (targets.calibrated_airspeed.is_some()
+                || previous.stage == SetupStage::Stabilising && flight_setup)
         {
             Some(configuration::read_simvar(
                 simulator,
@@ -238,15 +274,15 @@ impl A32nxInitialiser {
                 .bank
                 .as_ref()
                 .ok_or(InitialisationError::MissingReadback { field: "roll" })?;
-            let vertical_speed = vertical_speed.ok_or(InitialisationError::MissingReadback {
-                field: "vertical_speed",
-            })?;
             next.flight_path = Some(A32nxFlightPath::prepare(
                 simulator,
                 targets,
                 (pitch, bank),
                 vertical_speed,
-                next.pressure_altitude.map(|altitude| altitude.observed),
+                (
+                    next.altitude.map(|altitude| altitude.observed),
+                    previous.altitude_direction(targets),
+                ),
                 now,
                 previous.flight_path,
             )?);
@@ -265,6 +301,40 @@ impl A32nxInitialiser {
         }
         next.initialisation_timeout()?;
         Ok(next)
+    }
+
+    /// Positive for a climb to the target, negative for a descent, zero for direct capture.
+    fn altitude_direction(&self, targets: InitialisationConfig) -> f64 {
+        if let Some(PitchAltitudeSetup::Capturing(plan)) = self.pitch_altitude_setup {
+            return plan.direction;
+        }
+        match targets.vertical_speed.unwrap_or(0.0) {
+            0.0 => 0.0,
+            speed => speed.signum(),
+        }
+    }
+
+    /// Checks the selected altitude against the latest pre-write observations.
+    fn check_altitude(
+        &self,
+        reference: AltitudeReference,
+        target: Option<f64>,
+    ) -> Result<bool, InitialisationError> {
+        let Some(target) = target else {
+            return Ok(true);
+        };
+        let altitude = self
+            .altitude
+            .filter(|altitude| altitude.reference == reference)
+            .ok_or(InitialisationError::MissingReadback {
+                field: reference.field(),
+            })?;
+        if let Some(path) = self.flight_path {
+            return Ok(path.altitude_ready(target));
+        }
+        Ok(altitude.is_ready(target)
+            && self.pitch.is_none_or(|pitch| pitch.is_ready())
+            && self.bank.is_none_or(|bank| bank.is_ready()))
     }
 
     /// Reads a configured mass/balance value and checks its inclusive absolute tolerance.
@@ -348,7 +418,7 @@ impl AircraftInitialiser for A32nxInitialiser {
 
     fn initialisation_timeout(&self) -> Result<Duration, InitialisationError> {
         let altitude = self
-            .pressure_altitude
+            .altitude
             .map_or(0.0, |altitude| altitude.ramp_seconds());
         let gear_pending = self.landing_gear.is_some() && self.ready_gear.is_none();
         let speed = self
@@ -423,6 +493,13 @@ impl AircraftInitialiser for A32nxInitialiser {
                 "feet",
             ),
             (
+                "geometric_height",
+                targets.geometric_height,
+                altitude::PLANE_ALT_ABOVE_GROUND,
+                altitude::ALTITUDE_TOLERANCE,
+                "feet",
+            ),
+            (
                 "calibrated_airspeed",
                 targets.calibrated_airspeed,
                 airspeed::CALIBRATED_AIRSPEED,
@@ -446,25 +523,26 @@ impl AircraftInitialiser for A32nxInitialiser {
         {
             airspeed.describe_verification(&mut output);
         }
-        if targets.has_flight_conditions() && !natural_flight {
-            for (field, variable, unit, tolerance) in [
-                ("pitch", PITCH, "degrees", ANGLE_TOLERANCE),
-                (
-                    "pitch_rate",
-                    PITCH_RATE,
-                    "degree per second",
-                    RATE_TOLERANCE,
-                ),
-            ] {
-                describe_deviation(
-                    &mut output,
-                    field,
-                    0.0,
-                    read_simvar(simulator, variable, unit).map(|value| -value),
-                    tolerance,
-                    if field == "pitch" { "deg" } else { "deg/s" },
-                );
-            }
+        if let Some(target) = targets
+            .pitch
+            .or((targets.has_flight_conditions() && !natural_flight).then_some(0.0))
+        {
+            describe_deviation(
+                &mut output,
+                "pitch",
+                target,
+                orientation::read_angle(simulator, PITCH, target),
+                ANGLE_TOLERANCE,
+                "deg",
+            );
+            describe_deviation(
+                &mut output,
+                "pitch_rate",
+                0.0,
+                read_simvar(simulator, PITCH_RATE, "degree per second").map(|value| -value),
+                RATE_TOLERANCE,
+                "deg/s",
+            );
         }
         if let Some(target) = targets
             .roll
@@ -489,7 +567,7 @@ impl AircraftInitialiser for A32nxInitialiser {
                 );
             }
         }
-        if targets.has_flight_conditions() {
+        if targets.has_flight_conditions() && targets.pitch.is_none() {
             describe_deviation(
                 &mut output,
                 "vertical_speed",
@@ -498,13 +576,13 @@ impl AircraftInitialiser for A32nxInitialiser {
                 flight_path::VS_TOLERANCE,
                 "ft/min",
             );
-            if let Some(path) = self.flight_path {
-                output.push_str(&format!(
-                    "\n  flight_path: settled={} trim_rate={:?} deg/s",
-                    path.is_ready(),
-                    path.trim_rate
-                ));
-            }
+        }
+        if let Some(path) = self.flight_path {
+            output.push_str(&format!(
+                "\n  flight_path: settled={} trim_rate={:?} deg/s",
+                path.is_ready(),
+                path.trim_rate
+            ));
         }
         output
     }
@@ -532,6 +610,29 @@ impl AircraftInitialiser for A32nxInitialiser {
         targets: InitialisationConfig,
         now: Duration,
     ) -> Result<(), InitialisationError> {
+        if self.stage == SetupStage::Stabilising
+            && matches!(
+                self.pitch_altitude_setup,
+                Some(PitchAltitudeSetup::Planned(_))
+            )
+        {
+            if landing_gear::read_on_ground(simulator)? {
+                return Err(InitialisationError::GroundContactDuringPitchSetup);
+            }
+            // Retain ownership so cleanup can release inhibition after a partial failure.
+            self.stage = SetupStage::Repositioning;
+            simulator
+                .write(AIRCRAFT_READY, 0.0, None)
+                .map_err(InitialisationError::Submit)?;
+            for event in flight_path::STICK_EVENTS {
+                simulator
+                    .write(event, 0.0, None)
+                    .map_err(InitialisationError::Submit)?;
+            }
+            self.flight_path = None;
+            self.altitude = None;
+            return Ok(());
+        }
         let mut next = Self::prepare(targets, simulator, now, self)?;
         if self.stage == SetupStage::NotStarted && targets.has_targets() {
             // Retain ownership even if the SDK reports failure after applying the write.
@@ -573,7 +674,14 @@ impl AircraftInitialiser for A32nxInitialiser {
         }
         let natural_flight =
             self.stage == SetupStage::Stabilising && targets.has_flight_conditions();
-        if !natural_flight && let Some(ths) = &next.ths {
+        let final_reposition = matches!(
+            next.pitch_altitude_setup,
+            Some(PitchAltitudeSetup::Planned(_))
+        );
+        if !natural_flight
+            && !final_reposition
+            && let Some(ths) = &next.ths
+        {
             ths.submit(simulator)?;
         }
         if let Some(flaps) = &next.flaps {
@@ -587,13 +695,13 @@ impl AircraftInitialiser for A32nxInitialiser {
                 bank.submit(simulator)?;
             }
         }
-        if !natural_flight && let Some(pressure_altitude) = &next.pressure_altitude {
-            pressure_altitude.submit(simulator)?;
+        if !natural_flight && let Some(altitude) = &next.altitude {
+            altitude.submit(simulator)?;
         }
         if let Some(landing_gear) = &next.landing_gear {
             landing_gear.submit(simulator)?;
         }
-        if let Some(calibrated_airspeed) = &next.calibrated_airspeed {
+        if !final_reposition && let Some(calibrated_airspeed) = &next.calibrated_airspeed {
             calibrated_airspeed.submit(simulator)?;
         }
         if let Some(path) = &next.flight_path {
@@ -604,8 +712,9 @@ impl AircraftInitialiser for A32nxInitialiser {
         }
         *self = next;
         if self.stage == SetupStage::Repositioning
+            && (targets.pitch.is_none() || self.pitch.is_some_and(|pitch| pitch.is_ready()))
             && self
-                .pressure_altitude
+                .altitude
                 .is_none_or(|altitude| altitude.ready_for_release())
             && self
                 .calibrated_airspeed
@@ -615,6 +724,15 @@ impl AircraftInitialiser for A32nxInitialiser {
                 .write(AIRCRAFT_READY, 1.0, None)
                 .map_err(InitialisationError::Submit)?;
             self.stage = SetupStage::Stabilising;
+            self.pitch_altitude_setup = match self.pitch_altitude_setup {
+                Some(PitchAltitudeSetup::Planned(plan)) => {
+                    Some(PitchAltitudeSetup::Capturing(plan))
+                }
+                None if targets.pitch.is_some() && self.altitude.is_some() => {
+                    Some(PitchAltitudeSetup::Measuring(PitchProbe::new(now)))
+                }
+                setup => setup,
+            };
             if let Some(airspeed) = &mut self.calibrated_airspeed {
                 airspeed.begin_stabilising(now);
             }
@@ -646,8 +764,18 @@ impl AircraftInitialiser for A32nxInitialiser {
         self.ready_gear = targets.landing_gear.filter(|_| gear);
         let stabilising = self.stage == SetupStage::Stabilising;
         let flight_setup = targets.has_flight_conditions();
-        let altitude = self.check_pressure_altitude(simulator, targets.pressure_altitude)?
-            && (targets.pressure_altitude.is_none() || stabilising);
+        let altitude = AltitudeReference::configured(targets);
+        let capturing = targets.pitch.is_none()
+            || matches!(
+                self.pitch_altitude_setup,
+                Some(PitchAltitudeSetup::Capturing(_))
+            );
+        let altitude_ready = match altitude {
+            Some((reference, target)) => {
+                stabilising && capturing && self.check_altitude(reference, Some(target))?
+            }
+            None => true,
+        };
         let speed = self.check_calibrated_airspeed(simulator, targets.calibrated_airspeed)?;
         let roll = self.check_roll(simulator, targets.roll)?;
         let path_ready = !flight_setup || self.flight_path.is_some_and(|path| path.is_ready());
@@ -659,14 +787,30 @@ impl AircraftInitialiser for A32nxInitialiser {
         {
             airspeed.invalidate_stability();
         }
-        let vertical_speed = targets.vertical_speed.unwrap_or(0.0);
-        if let (Some(path), Some(target)) = (self.flight_path, targets.pressure_altitude)
-            && path.missed_altitude(target, vertical_speed)
+        if let (Some(PitchAltitudeSetup::Measuring(probe)), Some(path), Some((_, target))) =
+            (&mut self.pitch_altitude_setup, self.flight_path, altitude)
+            && let Some(plan) =
+                probe.observe(&path, target, configuration_ready && path_ready && speed)?
         {
+            self.pitch_altitude_setup = Some(PitchAltitudeSetup::Planned(plan));
+        }
+        if let (Some(path), Some((reference, target))) = (self.flight_path, altitude)
+            && path.missed_altitude(target, self.altitude_direction(targets))
+        {
+            let current = path.altitude.unwrap_or(target);
+            if let Some(pitch) = targets.pitch {
+                return Err(InitialisationError::MissedPitchPlaybackAltitude {
+                    field: reference.field(),
+                    target,
+                    current,
+                    pitch,
+                });
+            }
             return Err(InitialisationError::MissedPlaybackAltitude {
+                field: reference.field(),
                 target,
-                current: path.altitude.unwrap_or(target),
-                vertical_speed,
+                current,
+                vertical_speed: targets.vertical_speed.unwrap_or(0.0),
             });
         }
         Ok(InitialisationConfig {
@@ -676,15 +820,17 @@ impl AircraftInitialiser for A32nxInitialiser {
             ths: targets.ths.filter(|_| !ths),
             flaps: targets.flaps.filter(|_| !flaps),
             landing_gear: targets.landing_gear.filter(|_| !gear),
-            pressure_altitude: targets.pressure_altitude.filter(|_| !altitude),
+            pressure_altitude: targets.pressure_altitude.filter(|_| !altitude_ready),
+            geometric_height: targets.geometric_height.filter(|_| !altitude_ready),
             calibrated_airspeed: targets
                 .calibrated_airspeed
                 .filter(|_| !configuration_ready || !speed),
-            vertical_speed: if flight_setup && !path_ready {
+            vertical_speed: if flight_setup && targets.pitch.is_none() && !path_ready {
                 Some(targets.vertical_speed.unwrap_or(0.0))
             } else {
                 None
             },
+            pitch: targets.pitch.filter(|_| !path_ready),
             roll: targets.roll.filter(|_| !roll),
         })
     }
@@ -739,7 +885,7 @@ impl AircraftInitialiser for A32nxInitialiser {
         let Some(target) = target else {
             return Ok(true);
         };
-        if self.flight_vertical_speed.is_some() {
+        if self.pitch.is_some() {
             return Ok(true);
         }
         let ths = self
@@ -787,21 +933,15 @@ impl AircraftInitialiser for A32nxInitialiser {
         _: &mut dyn SimulatorAdapter,
         target: Option<f64>,
     ) -> Result<bool, InitialisationError> {
-        let Some(target) = target else {
-            return Ok(true);
-        };
-        if let Some(path) = self.flight_path {
-            return Ok(path.altitude_ready(target));
-        }
-        let altitude =
-            self.pressure_altitude
-                .as_ref()
-                .ok_or(InitialisationError::MissingReadback {
-                    field: "pressure_altitude",
-                })?;
-        Ok(altitude.is_ready(target)
-            && self.pitch.is_none_or(|pitch| pitch.is_ready())
-            && self.bank.is_none_or(|bank| bank.is_ready()))
+        self.check_altitude(AltitudeReference::Pressure, target)
+    }
+
+    fn check_geometric_height(
+        &self,
+        _: &mut dyn SimulatorAdapter,
+        target: Option<f64>,
+    ) -> Result<bool, InitialisationError> {
+        self.check_altitude(AltitudeReference::Geometric, target)
     }
 
     fn check_calibrated_airspeed(
@@ -843,6 +983,17 @@ impl AircraftInitialiser for A32nxInitialiser {
         target: Option<f64>,
     ) -> Result<bool, InitialisationError> {
         Ok(target.is_none() || self.flight_path.is_some_and(|path| path.is_ready()))
+    }
+
+    fn check_pitch(
+        &self,
+        _: &mut dyn SimulatorAdapter,
+        target: Option<f64>,
+    ) -> Result<bool, InitialisationError> {
+        Ok(target.is_none_or(|target| {
+            self.pitch.is_some_and(|pitch| pitch.target == target)
+                && self.flight_path.is_some_and(|path| path.is_ready())
+        }))
     }
 }
 
@@ -989,8 +1140,10 @@ mod tests {
                     flaps: None,
                     landing_gear: None,
                     pressure_altitude: None,
+                    geometric_height: None,
                     calibrated_airspeed: None,
                     vertical_speed: None,
+                    pitch: None,
                     roll: None,
                 },
                 Duration::ZERO,
