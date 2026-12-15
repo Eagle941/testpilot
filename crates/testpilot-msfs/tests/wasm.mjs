@@ -51,7 +51,7 @@ ${setup ? "[initialisation]\nflaps = 1" : ""}
     };
     const names = Object.keys(locals);
     let frame = 0;
-    let failCleanupWrite;
+    const failedWrites = new Set();
     const calls = [];
     const memory = () => Buffer.from(wasm.memory.buffer);
     const string = p => memory().toString("utf8", p, memory().indexOf(0, p));
@@ -66,8 +66,8 @@ ${setup ? "[initialisation]\nflaps = 1" : ""}
         register_named_variable(p) {
             const name = string(p);
             calls.push(name);
-            if (name === failCleanupWrite && faultAt === undefined) {
-                failCleanupWrite = undefined;
+            // When a callback fault is scheduled, allow setup writes until it fires.
+            if (failedWrites.has(name) && faultAt === undefined) {
                 return -1;
             }
             return names.indexOf(name);
@@ -115,9 +115,10 @@ ${setup ? "[initialisation]\nflaps = 1" : ""}
     const event = service => wasm.testpilot_gauge_callback(1n, service, 0);
     event(PRE_INSTALL);
     event(POST_INSTALL);
-    shutdown = () => {
+    shutdown = afterPreKill => {
         shutdown = undefined;
         event(PRE_KILL);
+        afterPreKill?.();
         event(POST_KILL);
         wasm.free(model);
     };
@@ -134,9 +135,7 @@ ${setup ? "[initialisation]\nflaps = 1" : ""}
         calls,
         shutdown,
         log: () => readFileSync(log, "utf8"),
-        failCleanupOnce(name) {
-            failCleanupWrite = name;
-        },
+        failedWrites,
         failAtmosphere() {
             wasm.process_atmosphere_points_callback(-1, 0, 0, 0, 0);
         },
@@ -193,6 +192,24 @@ test("shutdown reports a callback fault when there is no next frame", t => {
     sim.failAtmosphere();
     sim.shutdown();
     assert.match(sim.log(), /atmosphere callback: negative point count -1/);
+});
+
+test("updates after PreKill are ignored until PostKill retries aircraft release", t => {
+    const sim = gauge(t, { setup: true, faultAt: "0 (>K:FLAPS_1)" });
+    sim.locals[ARMED] = 1;
+    sim.failedWrites.add("A32NX_IS_READY");
+    sim.update(2);
+    assert.equal(sim.locals.A32NX_IS_READY, 0);
+    const beforeKill = sim.calls.length;
+    sim.shutdown(() => {
+        assert.deepEqual(sim.calls.slice(beforeKill), ["A32NX_IS_READY", ARMED]);
+        sim.failedWrites.delete("A32NX_IS_READY");
+        const before = sim.calls.length;
+        sim.update(2);
+        assert.equal(sim.calls.length, before);
+        assert.equal(sim.locals.A32NX_IS_READY, 0);
+    });
+    assert.equal(sim.locals.A32NX_IS_READY, 1);
 });
 
 for (const [input, operation] of [
@@ -266,32 +283,36 @@ test("a fault during setup allows aircraft release but prevents playback", t => 
     assertDisabled(sim);
 });
 
-test("a failed release is retried even when the atmosphere failed in the same frame", t => {
+test("disabled replay retries only the failed aircraft release", t => {
     const sim = gauge(t, { setup: true, faultAt: "0 (>K:FLAPS_1)" });
-    sim.failCleanupOnce("A32NX_IS_READY");
+    sim.failedWrites.add("A32NX_IS_READY");
     sim.locals[ARMED] = 1;
-    sim.update(2);
+    sim.update(3);
     assert.match(sim.log(), /TESTPILOT ERROR/);
-    assert.equal(sim.locals.A32NX_IS_READY, 1);
+    assert.equal(sim.locals.A32NX_IS_READY, 0);
     assert.equal(sim.locals[ARMED], 0);
     assert.equal(sim.telemetry(), undefined);
+    sim.failedWrites.delete("A32NX_IS_READY");
+    const before = sim.calls.length;
     sim.update();
+    assert.deepEqual(sim.calls.slice(before), ["A32NX_IS_READY"]);
+    assert.equal(sim.locals.A32NX_IS_READY, 1);
     assertDisabled(sim);
 });
 
-test("a fatal fault flushes completed frames and retries only outstanding cleanup", t => {
+test("a fatal fault flushes completed frames without retrying a failed disarm", t => {
     const sim = gauge(t);
     sim.locals[ARMED] = 1;
     sim.update(3);
     assert.equal(sim.locals.TEST, 2);
-    sim.failCleanupOnce(ARMED);
+    sim.failedWrites.add(ARMED);
     sim.failAtmosphere();
-    sim.update();
-    assert.equal(sim.telemetry(), "alt.time,alt.value,x.time,x.value\n0,12345,0,2\n");
-    assert.equal(sim.locals[ARMED], 1);
     const before = sim.calls.length;
     sim.update();
     assert.deepEqual(sim.calls.slice(before), [ARMED]);
-    assert.equal(sim.locals[ARMED], 0);
+    assert.match(sim.log(), /cleanup failed/);
+    assert.equal(sim.telemetry(), "alt.time,alt.value,x.time,x.value\n0,12345,0,2\n");
+    assert.equal(sim.locals[ARMED], 1);
+    sim.failedWrites.delete(ARMED);
     assertDisabled(sim);
 });

@@ -1,7 +1,4 @@
-//! Replay parsing and playback interfaces plus the MSFS WASM gauge entry point.
-//!
-//! The public modules can be tested on the host. Direct `msfs-rs` integration
-//! is compiled only for `wasm32` targets.
+//! TestPilot gauge lifecycle and composition of the replay, aircraft and MSFS crates.
 
 #![cfg_attr(
     not(test),
@@ -20,5 +17,12 @@
 /// MSFS gauge entrypoint and event loop.
 mod gauge;
 
-/// Replay interfaces retained at their original `testpilot` module paths.
-pub use testpilot_core::{config, cursor, error, initialisation, playback, recording};
+/// Runtime selection of aircraft-specific setup.
+mod aircraft;
+/// Idle-only arming edge detection.
+mod arming;
+/// One prepared replay and its active phase.
+mod run;
+/// Host-testable gauge orchestration.
+mod runtime;
+pub use runtime::Runtime;

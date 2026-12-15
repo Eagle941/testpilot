@@ -8,19 +8,18 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+anyhow.workspace = true
+testpilot-config.workspace = true
 testpilot-core.workspace = true
-testpilot-msfs.workspace = true
 testpilot-a32nx.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 msfs.workspace = true
-
-[dev-dependencies]
-criterion.workspace = true
+testpilot-msfs.workspace = true
 
 [lints]
 workspace = true
 
-[[bench]]
-name = "hot_path"
-harness = false
+[dev-dependencies]
+thiserror.workspace = true
+testpilot-a32nx = { workspace = true, features = ["test-support"] }
