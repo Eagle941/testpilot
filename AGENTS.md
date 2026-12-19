@@ -187,7 +187,9 @@ new abstractions.
   failed releases retryable. Do not accept another replay while outstanding
   cleanup could interfere with it. Make cleanup idempotent where practical.
 - Keep the gauge alive after run failures and await event-stream closure before
-  returning on shutdown or setup failure.
+  returning on shutdown or setup failure. An atmosphere callback fault disables
+  all replay until module unload, including scenarios without wind. Continue
+  retrying outstanding cleanup without polling for arming edges.
 - Reopen the configuration and scenario files for each replay so they may be
   changed while the gauge is loaded. Continue streaming scenario data during
   playback.
