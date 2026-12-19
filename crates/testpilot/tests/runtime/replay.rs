@@ -1,5 +1,5 @@
 use super::*;
-use testpilot_config::{ConfigError, InputError};
+use testpilot_config::{ConfigError, InputError, ScenarioError};
 use testpilot_core::{InjectionError, PlaybackError, RecordingError, TelemetryError};
 
 fn runtime(fixture: &Fixture, simulator: FakeSimulator) -> (Runtime, SimulatorHandle) {
@@ -209,6 +209,96 @@ fn recordings_are_first_sampled_after_injection() {
         "pitch.time,pitch.value,elevator_position.time,elevator_position.value,sidestick_pitch_position.time,sidestick_pitch_position.value\n\
              0,0.25,0,0.75,0,0\n\
              0.5,0.5,0.5,1,0.5,0.5\n"
+    );
+}
+
+#[test]
+fn f32_injection_preserves_clock_and_readback_precision_until_a_late_overflow() {
+    let fixture =
+        Fixture::new(&INJECTED_VALUES_ONLY_CONFIG.replace("[-100.0, 100.0]", "[-1.0, 1.0]"));
+    fs::write(
+        fixture.directory.join("scenario.csv"),
+        "sidestick_pitch_position.time,sidestick_pitch_position.value\n\
+         0,1.00000001\n86400,0.1000000001\n86400.002,0.3000000001\n86401,1e39\n",
+    )
+    .unwrap();
+    let mut fake = FakeSimulator::new(Duration::ZERO);
+    fake.queue_reads(ARMED_VARIABLE, [1.]);
+    fake.queue_reads(
+        "A:PLANE PITCH DEGREES",
+        [1.00000001, 0.1000000001, 0.2000000001],
+    );
+    let (mut runtime, simulator) = runtime(&fixture, fake);
+    runtime.pre_update().unwrap();
+    runtime.pre_update().unwrap();
+    for (millis, expected) in [(0, 1.0_f32), (86_400_000, 0.1), (86_400_001, 0.2)] {
+        simulator.borrow_mut().time = Duration::from_millis(millis);
+        runtime.pre_update().unwrap();
+        assert_eq!(
+            last_write(&simulator.borrow(), "K:AXIS_ELEVATOR_SET"),
+            f64::from(expected)
+        );
+    }
+    simulator.borrow_mut().time = Duration::from_millis(86_400_003);
+    simulator.borrow_mut().clear_operations();
+    let error = runtime.pre_update().unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<PlaybackError>(),
+        Some(PlaybackError::Input(InputError::Scenario {
+            source: ScenarioError::NonFiniteValue { line: Some(5), .. },
+            ..
+        }))
+    ));
+    assert_no_replay_writes(&simulator.borrow());
+    assert_eq!(
+        fixture.telemetry_contents(),
+        "pitch.time,pitch.value,sidestick_pitch_position.time,sidestick_pitch_position.value\n\
+         0,1.00000001,0,1\n86400,0.1000000001,86400,0.1\n86400.001,0.2000000001,86400.001,0.2\n"
+    );
+}
+
+#[test]
+fn reordered_columns_keep_each_signals_range_destination_and_telemetry_position() {
+    let (input, _) = CONFIG.split_once("[record.0]").unwrap();
+    let fixture = Fixture::new(&format!(
+        r#"{input}
+[inject.1]
+name = "roll"
+variable = "L:ROLL"
+source_range = [0, 10]
+simulator_range = [100, 200]
+"#
+    ));
+    fs::write(
+        fixture.directory.join("scenario.csv"),
+        "roll.time,roll.value,sidestick_pitch_position.time,sidestick_pitch_position.value\n\
+         0,5,0,-50\n1,10,1,100\n",
+    )
+    .unwrap();
+    let mut fake = FakeSimulator::new(duration(10.0));
+    fake.queue_reads(ARMED_VARIABLE, [1.0]);
+    let (mut runtime, simulator) = runtime(&fixture, fake);
+    runtime.pre_update().unwrap();
+    runtime.pre_update().unwrap();
+    simulator.borrow_mut().clear_operations();
+    runtime.pre_update().unwrap();
+    assert_eq!(
+        simulator.borrow().operations,
+        [
+            Operation::Write {
+                variable: "K:AXIS_ELEVATOR_SET".into(),
+                value: -0.5
+            },
+            Operation::Write {
+                variable: "L:ROLL".into(),
+                value: 150.0
+            },
+        ]
+    );
+    runtime.stop().unwrap();
+    assert_eq!(
+        fixture.telemetry_contents(),
+        "sidestick_pitch_position.time,sidestick_pitch_position.value,roll.time,roll.value\n0,-0.5,0,150\n"
     );
 }
 

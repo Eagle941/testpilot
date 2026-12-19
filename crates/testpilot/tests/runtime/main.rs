@@ -196,7 +196,6 @@ fn settle_250_knots(
 ) {
     let targets = testpilot_config::open(&fixture.config_path)
         .unwrap()
-        .config
         .initialisation
         .unwrap();
     let pressure = match targets.altitude {

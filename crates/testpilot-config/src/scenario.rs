@@ -11,19 +11,29 @@ use csv::{Position, Reader, ReaderBuilder, StringRecord, Trim};
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sample {
     pub time: Duration,
-    pub value: f64,
+    pub value: f32,
 }
 
 /// Streams in injection order, each positioned at its first data row.
 #[derive(Debug)]
 pub struct ScenarioCsv {
     pub path: PathBuf,
-    pub signals: Vec<SignalReader>,
+    /// Only consuming the scenario exposes its readers. Playback always starts at row one.
+    signals: Vec<SignalReader>,
+}
+
+impl IntoIterator for ScenarioCsv {
+    type Item = SignalReader;
+    type IntoIter = std::vec::IntoIter<SignalReader>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.signals.into_iter()
+    }
 }
 
 impl ScenarioCsv {
     /// Resolve all columns from the same header, with one file position per signal.
-    pub(crate) fn open(path: &Path, inputs: &[InjectionConfig]) -> Result<Self, ScenarioError> {
+    pub(crate) fn open(path: &Path, inputs: Vec<InjectionConfig>) -> Result<Self, ScenarioError> {
         let mut signals = Vec::with_capacity(inputs.len());
         for input in inputs {
             let csv_error = |operation, source| ScenarioError::Csv {
@@ -56,9 +66,8 @@ impl ScenarioCsv {
             }
             signals.push(SignalReader {
                 path: path.to_owned(),
-                name: input.name.clone(),
-                source_range: input.source_range,
-                time_column: Self::find_time_column(headers, input)?,
+                time_column: Self::find_time_column(headers, &input)?,
+                input,
                 reader,
                 previous: None,
                 row: StringRecord::new(),
@@ -110,10 +119,8 @@ impl ScenarioCsv {
 pub struct SignalReader {
     /// Source file for diagnostics.
     path: PathBuf,
-    /// Logical name from the configuration.
-    name: String,
-    /// Inclusive bounds for this signal's raw CSV values.
-    source_range: [f64; 2],
+    /// Configuration used to resolve the columns and validate every sample.
+    input: InjectionConfig,
     /// Index of the time column, immediately followed by the value.
     time_column: usize,
     /// Independent file position.
@@ -153,39 +160,44 @@ impl Iterator for SignalReader {
 }
 
 impl SignalReader {
+    /// The definition stays paired with the stream throughout playback.
+    pub fn input(&self) -> &InjectionConfig {
+        &self.input
+    }
+
     /// Validate the start in seconds and strict ordering at playback precision.
     fn parse_time(&self, text: &str, line: Option<u64>) -> Result<Duration, ScenarioError> {
         let time_seconds = text
             .parse::<f64>()
             .map_err(|source| ScenarioError::ParseNumber {
-                signal: self.name.clone(),
+                signal: self.input.name.clone(),
                 column: "time",
                 line,
                 source,
             })?;
         if !time_seconds.is_finite() {
             return Err(ScenarioError::NonFiniteTime {
-                signal: self.name.clone(),
+                signal: self.input.name.clone(),
                 line,
             });
         }
         if time_seconds < 0.0 {
             return Err(ScenarioError::NegativeTime {
-                signal: self.name.clone(),
+                signal: self.input.name.clone(),
                 time_seconds,
                 line,
             });
         }
         if self.previous.is_none() && time_seconds != 0.0 {
             return Err(ScenarioError::FirstTimestampNotZero {
-                signal: self.name.clone(),
+                signal: self.input.name.clone(),
                 time_seconds,
                 line,
             });
         }
         let time = Duration::try_from_secs_f64(time_seconds).map_err(|_| {
             ScenarioError::TimeOutOfRange {
-                signal: self.name.clone(),
+                signal: self.input.name.clone(),
                 time_seconds,
                 line,
             }
@@ -194,7 +206,7 @@ impl SignalReader {
             && time <= previous
         {
             return Err(ScenarioError::NonIncreasingTime {
-                signal: self.name.clone(),
+                signal: self.input.name.clone(),
                 previous,
                 time,
                 line,
@@ -203,26 +215,27 @@ impl SignalReader {
         Ok(time)
     }
 
-    /// Parse source units without clamping samples to the configured range.
-    fn parse_value(&self, text: &str, line: Option<u64>) -> Result<f64, ScenarioError> {
+    /// Compare samples and bounds at the same precision. A decimal value just
+    /// outside a bound can round to that bound. Never clamp a parsed value.
+    fn parse_value(&self, text: &str, line: Option<u64>) -> Result<f32, ScenarioError> {
         let value = text
-            .parse::<f64>()
+            .parse::<f32>()
             .map_err(|source| ScenarioError::ParseNumber {
-                signal: self.name.clone(),
+                signal: self.input.name.clone(),
                 column: "value",
                 line,
                 source,
             })?;
         if !value.is_finite() {
             return Err(ScenarioError::NonFiniteValue {
-                signal: self.name.clone(),
+                signal: self.input.name.clone(),
                 line,
             });
         }
-        let [minimum, maximum] = self.source_range;
+        let [minimum, maximum] = self.input.source_range;
         if !(minimum..=maximum).contains(&value) {
             return Err(ScenarioError::ValueOutsideSourceRange {
-                signal: self.name.clone(),
+                signal: self.input.name.clone(),
                 value,
                 minimum,
                 maximum,
@@ -236,7 +249,7 @@ impl SignalReader {
     /// this call. A later populated pair would make the series sparse.
     fn read_sample(&mut self) -> Result<Option<Sample>, ScenarioError> {
         let csv_error = |source| ScenarioError::Csv {
-            signal: self.name.clone(),
+            signal: self.input.name.clone(),
             operation: "read row of",
             source,
         };
@@ -250,13 +263,13 @@ impl SignalReader {
                 ("", "") => in_tail = true,
                 ("", _) | (_, "") => {
                     return Err(ScenarioError::HalfPopulatedPair {
-                        signal: self.name.clone(),
+                        signal: self.input.name.clone(),
                         line,
                     });
                 }
                 _ if in_tail => {
                     return Err(ScenarioError::SparseSeries {
-                        signal: self.name.clone(),
+                        signal: self.input.name.clone(),
                         line,
                     });
                 }
@@ -270,7 +283,7 @@ impl SignalReader {
         }
         if self.previous.is_none() {
             return Err(ScenarioError::MissingSamples {
-                signal: self.name.clone(),
+                signal: self.input.name.clone(),
             });
         }
         Ok(None)
@@ -302,7 +315,7 @@ mod tests {
             source_range: [-1., 1.],
             simulator_range: [-1., 1.],
         });
-        let mut streams = ScenarioCsv::open(&path, &inputs).unwrap().signals;
+        let mut streams = ScenarioCsv::open(&path, inputs.into()).unwrap().signals;
         for reader in &mut streams {
             for n in 0..100 {
                 assert_eq!(reader.next().unwrap().unwrap().time, Duration::from_secs(n));

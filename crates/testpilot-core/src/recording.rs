@@ -1,23 +1,59 @@
 //! Bounded-memory telemetry CSV creation and streaming serialization.
 
+use std::fmt::Write;
 use std::fs::{File, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use csv::{StringRecord, Writer, WriterBuilder};
+use thiserror::Error;
 use time::OffsetDateTime;
 
-pub use crate::error::RecordingError;
+/// Telemetry file creation, serialization, and finalization failures.
+#[derive(Debug, Error)]
+pub enum RecordingError {
+    #[error("failed to create telemetry file `{path}`: {source}")]
+    CreateFile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("failed to write telemetry file `{path}`: {source}")]
+    WriteCsv {
+        path: PathBuf,
+        #[source]
+        source: csv::Error,
+    },
+
+    #[error("failed to flush telemetry file `{path}`: {source}")]
+    FlushFile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("telemetry frame contains {found} values; expected {expected}")]
+    ValueCount { expected: usize, found: usize },
+
+    #[error("telemetry value for `{signal}` must be finite, got {value}")]
+    NonFiniteValue { signal: String, value: f64 },
+}
 
 /// Streaming telemetry writer with one adjacent time/value pair per signal.
 #[derive(Debug)]
-pub struct TelemetryRecorder {
+pub(crate) struct TelemetryRecorder {
     /// Absolute path to the output CSV file.
     filename: PathBuf,
     /// CSV writer bound to the telemetry file.
     writer: Writer<File>,
     /// Reused row buffer to avoid per-frame allocations.
     row_buffer: StringRecord,
+    /// Reused numeric text, including the common frame timestamp.
+    time: String,
+    /// Reused storage for formatting individual samples.
+    number: String,
     /// Recording column labels in deterministic output order.
     recording_signal_names: Vec<String>,
     /// Injection column labels in deterministic output order.
@@ -28,8 +64,8 @@ impl TelemetryRecorder {
     /// Creates a timestamped telemetry file without overwriting an existing file.
     pub fn new(
         directory: impl AsRef<Path>,
-        recording_names: &[String],
-        injected_names: &[String],
+        recording_names: Vec<String>,
+        injected_names: Vec<String>,
         started_at: SystemTime,
     ) -> Result<TelemetryRecorder, RecordingError> {
         let path = TelemetryRecorder::path_for(directory, started_at);
@@ -45,12 +81,19 @@ impl TelemetryRecorder {
             filename: path,
             writer: WriterBuilder::new().has_headers(false).from_writer(file),
             row_buffer: StringRecord::new(),
-            recording_signal_names: recording_names.to_vec(),
-            injected_signal_names: injected_names.to_vec(),
+            time: String::new(),
+            number: String::new(),
+            recording_signal_names: recording_names,
+            injected_signal_names: injected_names,
         };
         recorder.write_header()?;
         recorder.flush()?;
         Ok(recorder)
+    }
+
+    /// Name of a recording in the same order as the sampling schedules.
+    pub fn recording_name(&self, index: usize) -> &str {
+        &self.recording_signal_names[index]
     }
 
     /// Returns the generated telemetry path.
@@ -60,9 +103,6 @@ impl TelemetryRecorder {
 
     /// Computes the telemetry path from the UTC run start time and target directory.
     fn path_for(directory: impl AsRef<Path>, started_at: SystemTime) -> PathBuf {
-        // `SystemTime` values for telemetry filenames come from `SystemTime::now()` in normal
-        // execution, so they are expected to be well within supported UTC timestamp ranges.
-        // Keeping the conversion infallible here is acceptable for this low-likelihood edge case.
         let started_at: OffsetDateTime = started_at.into();
         let filename = format!(
             "telemetry_{:0>4}{:0>2}{:0>2}T{:0>2}{:0>2}{:0>2}.csv",
@@ -81,7 +121,7 @@ impl TelemetryRecorder {
         &mut self,
         elapsed: Duration,
         recording_values: &[Option<f64>],
-        injected_values: &[f64],
+        injected_values: &[f32],
     ) -> Result<(), RecordingError> {
         let expected_count = self.recording_signal_names.len() + self.injected_signal_names.len();
         if recording_values.len() != self.recording_signal_names.len()
@@ -93,37 +133,29 @@ impl TelemetryRecorder {
             });
         }
 
-        self.row_buffer.clear();
-        let time = elapsed.as_secs_f64().to_string();
+        let row = &mut self.row_buffer;
+        let time = &mut self.time;
+        let number = &mut self.number;
+        row.clear();
+        // Formatting into a String is infallible and reuses its capacity.
+        time.clear();
+        let _ = write!(time, "{}", elapsed.as_secs_f64());
+        for (name, &sample) in self.recording_signal_names.iter().zip(recording_values) {
+            if let Some(value) = sample {
+                push_sample(row, time, number, name, value)?;
+            } else {
+                row.push_field("");
+                row.push_field("");
+            }
+        }
+        for (name, &value) in self.injected_signal_names.iter().zip(injected_values) {
+            push_sample(row, time, number, name, value)?;
+        }
+        self.write_row()
+    }
 
-        for (recording_name, value) in self.recording_signal_names.iter().zip(recording_values) {
-            match value {
-                Some(value) => {
-                    self.row_buffer.push_field(&time);
-                    if !value.is_finite() {
-                        return Err(RecordingError::NonFiniteValue {
-                            signal: recording_name.clone(),
-                            value: *value,
-                        });
-                    }
-                    self.row_buffer.push_field(&value.to_string());
-                }
-                None => {
-                    self.row_buffer.push_field("");
-                    self.row_buffer.push_field("");
-                }
-            }
-        }
-        for (injected_name, value) in self.injected_signal_names.iter().zip(injected_values) {
-            self.row_buffer.push_field(&time);
-            if !value.is_finite() {
-                return Err(RecordingError::NonFiniteValue {
-                    signal: injected_name.clone(),
-                    value: *value,
-                });
-            }
-            self.row_buffer.push_field(&value.to_string());
-        }
+    /// Write the current header or complete data row.
+    fn write_row(&mut self) -> Result<(), RecordingError> {
         self.writer
             .write_record(&self.row_buffer)
             .map_err(|source| RecordingError::WriteCsv {
@@ -142,33 +174,41 @@ impl TelemetryRecorder {
             })
     }
 
-    #[cfg(test)]
-    /// Replaces the output with a real read-only file to exercise runtime write-failure cleanup.
-    pub(crate) fn make_output_read_only(&mut self) {
-        self.flush().unwrap();
-        self.writer = WriterBuilder::new()
-            .has_headers(false)
-            .from_writer(File::open(&self.filename).unwrap());
-    }
-
     /// Writes the paired `<signal>.time`/`<signal>.value` CSV header columns.
     fn write_header(&mut self) -> Result<(), RecordingError> {
         self.row_buffer.clear();
-        for name in &self.recording_signal_names {
-            self.row_buffer.push_field(&format!("{}.time", name));
-            self.row_buffer.push_field(&format!("{}.value", name));
+        for name in self
+            .recording_signal_names
+            .iter()
+            .chain(&self.injected_signal_names)
+        {
+            self.row_buffer.push_field(&format!("{name}.time"));
+            self.row_buffer.push_field(&format!("{name}.value"));
         }
-        for name in &self.injected_signal_names {
-            self.row_buffer.push_field(&format!("{}.time", name));
-            self.row_buffer.push_field(&format!("{}.value", name));
-        }
-        self.writer
-            .write_record(&self.row_buffer)
-            .map_err(|source| RecordingError::WriteCsv {
-                path: self.filename.clone(),
-                source,
-            })
+        self.write_row()
     }
+}
+
+/// Format each value at its native precision so injection columns round-trip
+/// as f32 while simulator observations retain all their f64 digits.
+fn push_sample(
+    row: &mut StringRecord,
+    time: &str,
+    number: &mut String,
+    name: &str,
+    value: impl std::fmt::Display + Into<f64> + Copy,
+) -> Result<(), RecordingError> {
+    if !value.into().is_finite() {
+        return Err(RecordingError::NonFiniteValue {
+            signal: name.to_owned(),
+            value: value.into(),
+        });
+    }
+    number.clear();
+    let _ = write!(number, "{value}");
+    row.push_field(time);
+    row.push_field(number);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -223,9 +263,13 @@ mod tests {
         let recording_names = vec!["pitch".to_owned(), "roll".to_owned()];
         let injected_names = vec!["sidestick_pitch_position".to_owned()];
         let started_at = UNIX_EPOCH + Duration::from_secs(946_684_800);
-        let mut recorder =
-            TelemetryRecorder::new(&directory, &recording_names, &injected_names, started_at)
-                .unwrap();
+        let mut recorder = TelemetryRecorder::new(
+            &directory,
+            recording_names.clone(),
+            injected_names.clone(),
+            started_at,
+        )
+        .unwrap();
         recorder
             .write_frame(
                 Duration::from_millis(1_500),
@@ -242,7 +286,7 @@ mod tests {
              1.5,1.25,1.5,-0.5,1.5,1\n"
         );
 
-        match TelemetryRecorder::new(&directory, &recording_names, &injected_names, started_at) {
+        match TelemetryRecorder::new(&directory, recording_names, injected_names, started_at) {
             Err(RecordingError::CreateFile { .. }) => {}
             _ => panic!("expected create-file failure"),
         }
@@ -258,8 +302,8 @@ mod tests {
         let injected_names = vec!["sidestick_roll_position".to_owned()];
         let mut recorder = TelemetryRecorder::new(
             &directory,
-            &recording_names,
-            &injected_names,
+            recording_names,
+            injected_names,
             UNIX_EPOCH + Duration::from_secs(42),
         )
         .unwrap();
@@ -287,13 +331,40 @@ mod tests {
     }
 
     #[test]
+    fn failed_flush_reports_the_file_and_preserves_previous_rows() {
+        let directory = fixture_directory();
+        fs::create_dir_all(&directory).unwrap();
+        let mut recorder =
+            TelemetryRecorder::new(&directory, vec![], vec!["pitch".into()], UNIX_EPOCH).unwrap();
+        recorder.write_frame(Duration::ZERO, &[], &[0.5]).unwrap();
+        recorder.flush().unwrap();
+        let original = recorder.path().to_owned();
+        // A read-only handle accepts buffered rows but fails the actual OS write.
+        recorder.writer = WriterBuilder::new()
+            .has_headers(false)
+            .from_writer(File::open(&original).unwrap());
+        recorder
+            .write_frame(Duration::from_secs(1), &[], &[1.0])
+            .unwrap();
+        assert!(
+            matches!(recorder.flush(), Err(RecordingError::FlushFile {path, ..}) if path == original)
+        );
+        drop(recorder);
+        assert_eq!(
+            fs::read_to_string(original).unwrap(),
+            "pitch.time,pitch.value\n0,0.5\n"
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn rejects_invalid_frames() {
         let directory = fixture_directory();
         fs::create_dir_all(&directory).unwrap();
         let recording_names = vec!["pitch".to_owned()];
         let injected_names = vec!["sidestick_pitch_position".to_owned()];
         let mut recorder =
-            TelemetryRecorder::new(&directory, &recording_names, &injected_names, UNIX_EPOCH)
+            TelemetryRecorder::new(&directory, recording_names, injected_names, UNIX_EPOCH)
                 .unwrap();
 
         match recorder.write_frame(Duration::ZERO, &[Some(0.0)], &[]) {
@@ -304,6 +375,15 @@ mod tests {
             Err(RecordingError::NonFiniteValue { .. }) => {}
             unexpected => panic!("expected non-finite value failure, got: {unexpected:?}"),
         }
+        assert!(matches!(
+            recorder.write_frame(Duration::ZERO, &[Some(1.0)], &[f32::INFINITY]),
+            Err(RecordingError::NonFiniteValue { signal, .. }) if signal == "sidestick_pitch_position"
+        ));
+        recorder.flush().unwrap();
+        assert_eq!(
+            fs::read_to_string(recorder.path()).unwrap().lines().count(),
+            1
+        );
         drop(recorder);
         fs::remove_dir_all(directory).unwrap();
     }

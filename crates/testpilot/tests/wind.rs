@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use testpilot_config::{ConfigError, InputError};
 use testpilot_core::{AdapterError, InjectionError, Simulator};
 
 type Runtime = testpilot::Runtime<WindSimulator>;
@@ -45,9 +46,11 @@ struct Io {
     reset_failure: Cell<bool>,
     write_failure: Cell<bool>,
     wind_failure: Cell<bool>,
+    rejected_vector: Cell<Option<[f32; 3]>>,
     aircraft_lookups: Cell<usize>,
     wind: Cell<[f32; 3]>,
     wind_writes: Cell<usize>,
+    control_writes: Cell<usize>,
     wind_seen_on_write: Cell<[f32; 3]>,
 }
 
@@ -61,7 +64,16 @@ impl Simulator for WindSimulator {
         }
         Ok(Duration::from_secs_f64(self.0.time.get()))
     }
+    fn validate_wind(&self, wind: [f32; 3]) -> Result<(), AdapterError> {
+        if self.0.rejected_vector.get() == Some(wind) {
+            return Err(AdapterError::Backend(
+                std::io::Error::other("wind conversion overflow").into(),
+            ));
+        }
+        Ok(())
+    }
     fn write_wind(&mut self, wind: [f32; 3]) -> Result<(), AdapterError> {
+        self.validate_wind(wind)?;
         if self.0.wind_failure.get() && wind != [0.0; 3] {
             return Err(AdapterError::Backend(
                 std::io::Error::other("wind write failed").into(),
@@ -89,7 +101,8 @@ impl Simulator for WindSimulator {
     ) -> Result<(), AdapterError> {
         let failed = match variable {
             "L:REPLAYER_ARMED" => self.0.reset_failure.get(),
-            "K:AXIS_ELEVATOR_SET" => {
+            "K:AXIS_ELEVATOR_SET" | "L:CONTROL" => {
+                self.0.control_writes.update(|count| count + 1);
                 self.0.wind_seen_on_write.set(self.0.wind.get());
                 self.0.write_failure.get()
             }
@@ -215,10 +228,9 @@ fn irregular_wind_playback_is_calm_before_running_and_after_completion() {
 }
 
 #[test]
-fn telemetry_preserves_f64_values_when_wind_commands_round_to_f32() {
+fn telemetry_and_wind_commands_share_the_same_f32_values() {
     let config = CONFIG.replace("WIND:Y", "K:AXIS_ELEVATOR_SET");
     let mut fixture = Fixture::with_config(&config);
-    // Only the simulator wind vector rounds to ±0.1. Telemetry keeps the full row.
     fs::write(
         fixture.directory.join("scenario.csv"),
         SCENARIO.replace(
@@ -233,32 +245,74 @@ fn telemetry_preserves_f64_values_when_wind_commands_round_to_f32() {
     fixture.runtime.stop().unwrap();
     assert_eq!(
         fixture.telemetry().lines().nth(1),
-        Some("0,0.1000000001,0,0.1000000001,0,-0.1000000001")
+        Some("0,0.1,0,0.1,0,-0.1")
     );
 }
 
 #[test]
-fn wind_overflow_after_range_conversion_stops_before_publication() {
+fn unrepresentable_wind_range_is_rejected_before_setup() {
     let config = CONFIG.replacen(
         "simulator_range = [-100.0, 100.0]",
         "simulator_range = [1e39, 2e39]",
         1,
     );
     let mut fixture = Fixture::with_config(&config);
-    fixture.arm();
-    fixture.io.time.set(102.0);
+    fixture.io.armed.set(1.0);
     let error = fixture.runtime.pre_update().unwrap_err();
     assert!(matches!(
-        error.downcast_ref::<InjectionError>(),
-        Some(InjectionError::WindOutOfRange {
-            variable: "WIND:X",
-            ..
-        })
+        error.downcast_ref::<InputError>(),
+        Some(InputError::Parse { source, .. }) if matches!(source.as_ref(),
+            ConfigError::InvalidInjectionRange { index: 0, field: "simulator_range", .. })
     ));
     assert_eq!(fixture.io.wind_writes.get(), 2); // Startup and cleanup only.
-    assert_eq!(fixture.io.wind.get(), [0.0; 3]);
     assert_eq!(fixture.io.armed.get(), 0.0);
-    assert_eq!(fixture.telemetry().lines().count(), 1);
+    assert!(fixture.telemetry_path().is_none());
+}
+
+#[test]
+fn invalid_wind_prevents_all_control_writes_in_any_configuration_position() {
+    for (axis, destinations) in [
+        ["WIND:X", "K:AXIS_ELEVATOR_SET", "L:CONTROL"],
+        ["K:AXIS_ELEVATOR_SET", "WIND:Y", "L:CONTROL"],
+        ["K:AXIS_ELEVATOR_SET", "L:CONTROL", "WIND:Z"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let config = CONFIG
+            .replace("WIND:X", destinations[0])
+            .replace("WIND:Y", destinations[1])
+            .replace("WIND:Z", destinations[2])
+            .replace("[-100.0, 100.0]", "[0.0, 2e38]");
+        let mut fixture = Fixture::with_config(&config);
+        let mut second = ["1,1"; 3];
+        second[axis] = "1,2e38";
+        fs::write(
+            fixture.directory.join("scenario.csv"),
+            format!(
+                "x.time,x.value,y.time,y.value,z.time,z.value\n0,1,0,1,0,1\n{}\n",
+                second.join(",")
+            ),
+        )
+        .unwrap();
+        let mut rejected = [0.; 3];
+        rejected[axis] = 2e38;
+        fixture.io.rejected_vector.set(Some(rejected));
+        fixture.arm();
+        fixture.frame(102.0);
+        assert_eq!(fixture.io.control_writes.get(), 2);
+        fixture.io.time.set(103.0);
+        let error = fixture.runtime.pre_update().unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<InjectionError>(),
+            Some(InjectionError::Wind(_))
+        ));
+        assert_eq!(fixture.io.control_writes.get(), 2);
+        assert_eq!(fixture.io.wind_writes.get(), 3); // Startup, first frame and cleanup.
+        assert_eq!(fixture.io.wind.get(), [0.0; 3]);
+        assert_eq!(fixture.io.armed.get(), 0.0);
+        assert_eq!(fixture.telemetry().lines().count(), 2);
+    }
 }
 
 #[test]
@@ -414,9 +468,10 @@ fn duplicate_wind_components_are_rejected_before_setup_or_recording() {
         let mut fixture = Fixture::with_config(&config);
         fixture.io.armed.set(1.0);
         let error = fixture.runtime.pre_update().unwrap_err();
-        assert!(matches!(error.downcast_ref::<InjectionError>(),
-            Some(InjectionError::DuplicateWind { variable, first: a, second: b })
-            if variable == to && a == first && b == second));
+        assert!(matches!(error.downcast_ref::<InputError>(),
+            Some(InputError::Parse { source, .. }) if matches!(source.as_ref(),
+                ConfigError::DuplicateWind { variable, first: a, second: b }
+                if variable == to && a == first && b == second)));
         assert_eq!(fixture.io.aircraft_lookups.get(), 0);
         assert!(fixture.telemetry_path().is_none());
         assert_eq!(fixture.io.armed.get(), 0.0);

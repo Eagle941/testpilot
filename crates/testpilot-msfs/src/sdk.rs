@@ -55,6 +55,11 @@ impl Simulator for MsfsSimulator {
         Ok(())
     }
 
+    fn validate_wind(&self, wind: [f32; 3]) -> Result<(), AdapterError> {
+        wind::prepare_wind(wind)?;
+        Ok(())
+    }
+
     fn write_wind(&mut self, wind: [f32; 3]) -> Result<(), AdapterError> {
         Ok(wind::write_wind(wind)?)
     }

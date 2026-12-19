@@ -1,6 +1,4 @@
-//! Replay configuration, streaming, playback and lifecycle orchestration.
-//!
-//! Simulator and aircraft services are supplied through host-testable traits.
+//! Simulator-independent playback, telemetry and integration contracts.
 
 #![cfg_attr(
     not(test),
@@ -15,25 +13,23 @@
     )
 )]
 
-/// Arming state and transition tracking used by runtime start/stop control.
-mod arm;
-
-pub mod aircraft_initialisation;
-pub mod config;
-/// Scenario cursor abstraction, readers, and row interpolation sources.
-pub mod cursor;
-pub mod error;
-pub mod initialisation;
+mod aircraft;
+/// Sequential time/value bracketing.
+mod cursor;
 mod injection;
-pub mod playback;
-pub mod recording;
-pub mod runtime;
-pub mod simulator;
+/// Linear interpolation and unit conversion.
+mod interpolation;
+mod playback;
+/// Streaming CSV output.
+mod recording;
+/// Frame-based signal sampling.
+mod sampling;
+mod simulator;
 mod telemetry;
 
-#[cfg(test)]
-mod tests {
-    mod playback;
-    mod shared;
-    mod validation;
-}
+pub use aircraft::{Aircraft, Progress};
+pub use injection::InjectionError;
+pub use playback::{Playback, PlaybackError, PlaybackFrame, PlaybackStep};
+pub use recording::RecordingError;
+pub use simulator::{AdapterError, Simulator};
+pub use telemetry::{Telemetry, TelemetryError};

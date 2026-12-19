@@ -69,7 +69,8 @@ fn validate_scenario(bytes: &[u8]) -> Result<ScenarioSummary, ScenarioError> {
         let files = open(directory.join("config.toml"))?;
         let mut signals = Vec::new();
         let mut duration = Duration::ZERO;
-        for (definition, reader) in files.config.inject.iter().zip(files.scenario.signals) {
+        for reader in files.scenario {
+            let signal = reader.input().name.clone();
             let mut sample_count = 0;
             let mut final_time = Duration::ZERO;
             for sample in reader {
@@ -78,7 +79,7 @@ fn validate_scenario(bytes: &[u8]) -> Result<ScenarioSummary, ScenarioError> {
             }
             duration = duration.max(final_time);
             signals.push(SignalSummary {
-                signal: definition.name.clone(),
+                signal,
                 sample_count,
                 final_time,
             });
@@ -232,6 +233,21 @@ fn rejects_invalid_and_out_of_range_values() {
 }
 
 #[test]
+fn samples_are_compared_at_f32_precision_before_playback() {
+    assert!(validate("0,100.000001,0,-200.000001\n").is_ok());
+    assert!(matches!(
+        validate("0,100.00001,0,0\n"),
+        Err(ScenarioError::ValueOutsideSourceRange { value, .. }) if value == 100_f32.next_up()
+    ));
+    for value in ["1e39", "-1e39"] {
+        assert!(matches!(
+            validate(&format!("0,{value},0,0\n")),
+            Err(ScenarioError::NonFiniteValue { line: Some(2), .. })
+        ));
+    }
+}
+
+#[test]
 fn each_signal_uses_its_own_inclusive_source_range_in_any_column_order() {
     let directory = input_files(
         b"sidestick_roll_position.time,sidestick_roll_position.value,sidestick_pitch_position.time,sidestick_pitch_position.value\n\
@@ -242,7 +258,8 @@ fn each_signal_uses_its_own_inclusive_source_range_in_any_column_order() {
     let mut streams = open(directory.join("config.toml"))
         .unwrap()
         .scenario
-        .signals;
+        .into_iter()
+        .collect::<Vec<_>>();
 
     // Both signals contain 150. Only roll allows it in source units.
     for value in [-200., 200., 150.] {
@@ -296,7 +313,7 @@ fn streams_long_inputs_without_collecting_samples() {
     drop(csv);
 
     let files = open(directory.join("config.toml")).unwrap();
-    for mut reader in files.scenario.signals {
+    for mut reader in files.scenario {
         for n in 0..20_000 {
             assert_eq!(reader.next().unwrap().unwrap().time, Duration::from_secs(n));
         }
@@ -323,7 +340,8 @@ fn a_reader_reports_its_own_sparse_tail_without_advancing_other_signals() {
     let mut streams = open(directory.join("config.toml"))
         .unwrap()
         .scenario
-        .signals;
+        .into_iter()
+        .collect::<Vec<_>>();
     assert_eq!(streams[0].next().unwrap().unwrap().value, 5.);
     assert!(matches!(
         streams[0].next(),
@@ -352,7 +370,8 @@ fn a_tail_scan_ignores_other_signals_and_rejects_either_half_of_a_pair() {
         let mut streams = open(directory.join("config.toml"))
             .unwrap()
             .scenario
-            .signals;
+            .into_iter()
+            .collect::<Vec<_>>();
         assert_eq!(streams[0].next().unwrap().unwrap().time, Duration::ZERO);
         assert!(matches!(
             streams[0].next(),

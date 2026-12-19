@@ -132,9 +132,9 @@ pub fn atmosphere_fault() -> Option<CallbackError> {
 
 /// Replace the entire vector only after all north/east/down components in m/s
 /// convert successfully. Clearing always works, even before the first callback.
-pub(crate) fn write_wind([x, y, z]: [f32; 3]) -> Result<(), SimulatorError> {
+pub(crate) fn write_wind(wind: [f32; 3]) -> Result<(), SimulatorError> {
     let mut state = WIND.get();
-    if [x, y, z] == [0.0; 3] {
+    if wind == [0.0; 3] {
         if let Status::Ready(command) = &mut state.status {
             *command = [0.0; 3];
             WIND.set(state);
@@ -145,12 +145,18 @@ pub(crate) fn write_wind([x, y, z]: [f32; 3]) -> Result<(), SimulatorError> {
     if !matches!(state.status, Status::Ready(_)) {
         return Err(SimulatorError::AtmosphereUnavailable);
     }
+    state.status = Status::Ready(prepare_wind(wind)?);
+    WIND.set(state);
+    Ok(())
+}
+
+/// Convert north/east/down in m/s to callback order (east/up/north in ft/s).
+/// Both validation and publication must reject the same numeric inputs.
+pub fn prepare_wind([x, y, z]: [f32; 3]) -> Result<[f32; 3], SimulatorError> {
     let x = component_ft_s(WIND_AXES[0], x)?;
     let y = component_ft_s(WIND_AXES[1], y)?;
     let z = component_ft_s(WIND_AXES[2], z)?;
-    state.status = Status::Ready([y, -z, x]);
-    WIND.set(state);
-    Ok(())
+    Ok([y, -z, x])
 }
 
 /// A finite command in m/s can still overflow when converted to ft/s.
@@ -473,6 +479,32 @@ mod tests {
             // SAFETY: negative counts are rejected before any pointer is accessed.
             unsafe {
                 process_atmosphere_points_callback(-1, null(), 308, null_mut(), null_mut());
+            }
+        }
+
+        #[test]
+        fn preparation_checks_every_axis_without_publishing_or_requiring_a_callback() {
+            reset_for_test();
+            assert_eq!(
+                prepare_wind([10.0, -2.5, -5.0]).unwrap(),
+                [-8.2021, 16.4042, 32.8084]
+            );
+            assert_eq!(callback(), [0.0; 3]);
+            write_wind([2., 3., 4.]).unwrap();
+            let previous = callback();
+            for (axis, &name) in WIND_AXES.iter().enumerate() {
+                for value in [2e38, -2e38] {
+                    let mut command = [0.0; 3];
+                    command[axis] = value;
+                    assert_eq!(
+                        prepare_wind(command),
+                        Err(SimulatorError::WindOutOfRange {
+                            variable: name.to_owned(),
+                            value,
+                        })
+                    );
+                    assert_eq!(callback(), previous);
+                }
             }
         }
 

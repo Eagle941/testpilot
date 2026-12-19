@@ -1,320 +1,235 @@
-//! Validated playback samples, interpolation, and range conversion.
-
+//! A streaming scenario evaluated at explicit elapsed simulator timestamps.
+use crate::{InjectionError, Simulator, cursor::Cursor, injection::InputBindings};
 use std::time::Duration;
+use testpilot_config::{InputError, ScenarioCsv};
+use thiserror::Error;
 
-pub use crate::error::PlaybackError;
-
-/// One finite scenario value at an explicit scenario-relative time.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Sample {
-    /// Scenario-relative sample time.
-    pub time: Duration,
-    /// Finite value in the signal's configured source scale.
-    pub value: f64,
+/// Failures while priming or advancing input streams.
+#[derive(Debug, Error)]
+pub enum PlaybackError {
+    #[error(transparent)]
+    Input(#[from] InputError),
+    #[error("input stream for {signal} is empty")]
+    EmptyStream { signal: String },
+    #[error("simulation time moved backwards from {previous:?} to {current:?}")]
+    Backwards {
+        previous: Duration,
+        current: Duration,
+    },
+    #[error("interpolation or conversion produced a non-finite value for {signal}")]
+    Conversion { signal: String },
 }
 
-impl Sample {
-    /// Creates a sample after validating its value.
-    pub fn new(time: Duration, value: f64) -> Result<Sample, PlaybackError> {
-        if !value.is_finite() {
-            return Err(PlaybackError::NonFiniteValue { value });
-        }
+/// Result of evaluating one simulator timestamp.
+#[derive(Debug)]
+pub enum PlaybackStep<'a> {
+    /// A new frame of converted values, borrowed until the next advance.
+    Frame(PlaybackFrame<'a>),
+    /// Simulator time has not advanced since the last frame.
+    Unchanged,
+    /// All input series have passed their final samples.
+    Complete,
+}
 
-        Ok(Sample { time, value })
+/// One evaluated row, bound to the destinations of the scenario that produced it.
+#[derive(Debug)]
+pub struct PlaybackFrame<'a>(&'a Playback);
+
+impl PlaybackFrame<'_> {
+    /// Read the converted values in numeric configuration order.
+    pub fn values(&self) -> &[f32] {
+        &self.0.values
+    }
+
+    /// Publish this frame before collecting any telemetry.
+    pub fn apply(&self, simulator: &mut dyn Simulator) -> Result<(), InjectionError> {
+        let playback = self.0;
+        playback
+            .bindings
+            .apply(simulator, &playback.signals, &playback.values)
     }
 }
 
-/// Two time-ordered samples that bound time-based linear interpolation.
-///
-/// A [`LinearSegment`] converts two scenario samples, `(t0, v0)` and
-/// `(t1, v1)`, into a value at a requested time `t` using:
-///
-/// ```text
-/// v0 + (t - t0) * (v1 - v0) / (t1 - t0)
-/// ```
-///
-/// The requested time must be between the two sample timestamps, inclusive.
-/// This type interpolates along the time series; it does not convert the
-/// resulting value between engineering or simulator ranges.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LinearSegment {
-    /// Earlier sample that bounds interpolation from below.
-    start: Sample,
-    /// Later sample that bounds interpolation from above.
-    end: Sample,
+/// Input streams and one reusable output row, all in configuration order.
+#[derive(Debug)]
+pub struct Playback {
+    /// One independently sampled time series per input.
+    signals: Vec<Cursor>,
+    /// Destinations resolved from the same ordered readers.
+    bindings: InputBindings,
+    /// None until the first sample, which can itself be at time zero.
+    previous: Option<Duration>,
+    /// Values in simulator units shared by injection and recording.
+    values: Vec<f32>,
 }
 
-impl LinearSegment {
-    /// Creates a segment whose end timestamp must be greater than its start.
-    pub fn new(start: Sample, end: Sample) -> Result<LinearSegment, PlaybackError> {
-        if end.time <= start.time {
-            return Err(PlaybackError::NonIncreasingSegment {
-                start: start.time,
-                end: end.time,
-            });
-        }
-
-        Ok(LinearSegment { start, end })
-    }
-
-    /// Returns the segment's earlier sample.
-    pub const fn start(self) -> Sample {
-        self.start
-    }
-
-    /// Returns the segment's later sample.
-    pub const fn end(self) -> Sample {
-        self.end
-    }
-
-    /// Interpolates the value at a timestamp within this segment, inclusively.
+impl Playback {
+    /// Open interpolation windows without issuing commands or creating telemetry.
+    /// Accessing individual readers consumes the scenario, so a partially read
+    /// stream cannot be handed back to playback.
     ///
-    /// Exact endpoint timestamps return the corresponding source value without
-    /// performing interpolation arithmetic.
-    pub fn value_at(self, time: Duration) -> Result<f64, PlaybackError> {
-        if time < self.start.time || time > self.end.time {
-            return Err(PlaybackError::TimeOutsideSegment {
-                time,
-                start: self.start.time,
-                end: self.end.time,
-            });
-        }
-        if time == self.start.time {
-            return Ok(self.start.value);
-        }
-        if time == self.end.time {
-            return Ok(self.end.value);
-        }
-
-        let factor = (time - self.start.time).as_secs_f64()
-            / (self.end.time - self.start.time).as_secs_f64();
-        let value = self.start.value + factor * (self.end.value - self.start.value);
-        if !value.is_finite() {
-            return Err(PlaybackError::ArithmeticOverflow);
-        }
-        Ok(value)
-    }
-}
-
-/// Converts values from a configured source range to a simulator range.
-///
-/// [`AffineRange`] applies an affine, or linear-with-offset, mapping after a
-/// time-series value has been interpolated. For source range `[x0, x1]`, target
-/// range `[y0, y1]`, and source value `x`, the converted value is:
-///
-/// ```text
-/// y0 + (x - x0) * (y1 - y0) / (x1 - x0)
-/// ```
-///
-/// For example, a source range of `[-25.0, 25.0]` can be mapped to the
-/// simulator range `[-16383.0, 16384.0]`. Values outside the source range are
-/// clamped. This type converts value scales; it does not interpolate between
-/// time-series samples. In the playback pipeline, [`LinearSegment`] runs first
-/// and [`AffineRange`] runs second.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AffineRange {
-    /// Inclusive source range, [minimum, maximum].
-    source: [f64; 2],
-    /// Inclusive target range, [minimum, maximum].
-    target: [f64; 2],
-}
-
-impl AffineRange {
-    /// Creates a conversion after validating both ranges.
-    pub fn new(source: [f64; 2], target: [f64; 2]) -> Result<AffineRange, PlaybackError> {
-        Self::validate_range("source", source)?;
-        Self::validate_range("target", target)?;
-        Ok(AffineRange { source, target })
+    /// ```compile_fail,E0382
+    /// # use testpilot_config::ScenarioCsv;
+    /// # use testpilot_core::Playback;
+    /// # fn example(scenario: ScenarioCsv) {
+    /// let _ = scenario.into_iter().next();
+    /// let _ = Playback::new(scenario);
+    /// # }
+    /// ```
+    pub fn new(scenario: ScenarioCsv) -> Result<Self, PlaybackError> {
+        let signals = scenario
+            .into_iter()
+            .map(Cursor::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            bindings: InputBindings::new(&signals),
+            values: vec![0.; signals.len()],
+            signals,
+            previous: None,
+        })
     }
 
-    /// Returns the inclusive source range.
-    pub const fn source(self) -> [f64; 2] {
-        self.source
+    /// Column names for the injection portion of telemetry.
+    pub fn input_names(&self) -> impl Iterator<Item = &str> {
+        self.signals
+            .iter()
+            .map(|signal| signal.input().name.as_str())
     }
 
-    /// Returns the inclusive target range.
-    pub const fn target(self) -> [f64; 2] {
-        self.target
-    }
-
-    /// Converts a finite source value with clamping to the configured source range.
-    ///
-    /// Values outside [`AffineRange::source`] are clamped.
-    pub fn convert(self, value: f64) -> Result<f64, PlaybackError> {
-        if !value.is_finite() {
-            return Err(PlaybackError::NonFiniteValue { value });
+    /// Evaluate a new timestamp once. Repeated callbacks leave every reader untouched.
+    pub fn advance(&mut self, elapsed: Duration) -> Result<PlaybackStep<'_>, PlaybackError> {
+        if let Some(previous) = self.previous {
+            if elapsed == previous {
+                return Ok(PlaybackStep::Unchanged);
+            }
+            if elapsed < previous {
+                return Err(PlaybackError::Backwards {
+                    previous,
+                    current: elapsed,
+                });
+            }
         }
-        let clamped = value.clamp(self.source[0], self.source[1]);
-
-        let converted = self.target[0]
-            + (clamped - self.source[0]) * (self.target[1] - self.target[0])
-                / (self.source[1] - self.source[0]);
-        if !converted.is_finite() {
-            return Err(PlaybackError::ArithmeticOverflow);
+        // Reading a later row can fail after other streams have advanced.
+        // Once consumed, their earlier timestamps cannot be evaluated again.
+        self.previous = Some(elapsed);
+        let mut complete = true;
+        for (cursor, slot) in self.signals.iter_mut().zip(&mut self.values) {
+            cursor.advance(elapsed)?;
+            complete &= cursor.finished(elapsed);
+            *slot = cursor.value(elapsed)?;
         }
-        Ok(converted)
-    }
-
-    /// Validates that a conversion range is finite and strictly increasing.
-    fn validate_range(name: &'static str, range: [f64; 2]) -> Result<(), PlaybackError> {
-        if !range.iter().all(|endpoint| endpoint.is_finite()) {
-            return Err(PlaybackError::InvalidRange {
-                name,
-                reason: "endpoints must be finite",
-            });
-        }
-        if range[0] >= range[1] {
-            return Err(PlaybackError::InvalidRange {
-                name,
-                reason: "lower endpoint must be less than upper endpoint",
-            });
-        }
-        Ok(())
+        Ok(if complete {
+            PlaybackStep::Complete
+        } else {
+            PlaybackStep::Frame(PlaybackFrame(self))
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
-    fn time(seconds: f64) -> Duration {
-        Duration::try_from_secs_f64(seconds).unwrap()
-    }
-
-    fn sample(seconds: f64, value: f64) -> Sample {
-        match Sample::new(time(seconds), value) {
-            Ok(sample) => sample,
-            Err(error) => panic!("valid test sample rejected: {error}"),
-        }
-    }
-
-    #[test]
-    fn preserves_sample_and_segment_values() {
-        let start = sample(0.2, -10.0);
-        let end = sample(0.7, 30.0);
-        let segment = LinearSegment::new(start, end)
-            .unwrap_or_else(|error| panic!("valid segment rejected: {error}"));
-
-        assert_eq!(
-            start,
-            Sample {
-                time: time(0.2),
-                value: -10.0
-            }
-        );
-        assert_eq!(segment.start(), start);
-        assert_eq!(segment.end(), end);
-    }
-
-    #[test]
-    fn interpolates_between_irregular_timestamps() {
-        let segment = match LinearSegment::new(sample(0.2, -10.0), sample(0.7, 30.0)) {
-            Ok(segment) => segment,
-            Err(error) => panic!("valid segment rejected: {error}"),
+    fn frame_at(playback: &mut Playback, time: Duration) -> PlaybackFrame<'_> {
+        let PlaybackStep::Frame(frame) = playback.advance(time).unwrap() else {
+            panic!("missing frame at {time:?}")
         };
-
-        assert_eq!(segment.value_at(time(0.2)), Ok(-10.0));
-        assert_eq!(segment.value_at(time(0.7)), Ok(30.0));
-        assert!((segment.value_at(time(0.45)).unwrap_or(f64::NAN) - 10.0).abs() < 1e-12);
+        frame
     }
 
     #[test]
-    fn rejects_invalid_samples_and_segments() {
-        assert_eq!(
-            Sample::new(Duration::ZERO, f64::INFINITY),
-            Err(PlaybackError::NonFiniteValue {
-                value: f64::INFINITY
-            })
-        );
-        assert_eq!(
-            LinearSegment::new(sample(1.0, 0.0), sample(1.0, 1.0)),
-            Err(PlaybackError::NonIncreasingSegment {
-                start: time(1.0),
-                end: time(1.0)
-            })
-        );
-    }
-
-    #[test]
-    fn rejects_interpolation_overflow() {
-        let segment = LinearSegment::new(sample(0.0, f64::MAX), sample(2.0, -f64::MAX))
-            .unwrap_or_else(|error| panic!("valid segment rejected: {error}"));
-
-        assert_eq!(
-            segment.value_at(time(1.0)),
-            Err(PlaybackError::ArithmeticOverflow)
-        );
-    }
-
-    #[test]
-    fn rejects_frame_times_outside_segment() {
-        let segment = LinearSegment::new(sample(1.0, 0.0), sample(2.0, 1.0))
-            .unwrap_or_else(|error| panic!("valid segment rejected: {error}"));
-
-        assert_eq!(
-            segment.value_at(time(0.99)),
-            Err(PlaybackError::TimeOutsideSegment {
-                time: time(0.99),
-                start: time(1.0),
-                end: time(2.0),
-            })
-        );
-        assert_eq!(
-            segment.value_at(time(2.01)),
-            Err(PlaybackError::TimeOutsideSegment {
-                time: time(2.01),
-                start: time(1.0),
-                end: time(2.0),
-            })
-        );
-    }
-
-    #[test]
-    fn converts_affine_ranges_with_clamping() {
-        let conversion = AffineRange::new([-100.0, 100.0], [-1.0, 1.0])
-            .unwrap_or_else(|error| panic!("valid conversion rejected: {error}"));
-
-        assert_eq!(conversion.convert(-100.0), Ok(-1.0));
-        assert_eq!(conversion.convert(0.0), Ok(0.0));
-        assert_eq!(conversion.source(), [-100.0, 100.0]);
-        assert_eq!(conversion.target(), [-1.0, 1.0]);
-        assert_eq!(conversion.convert(100.0), Ok(1.0));
-        match conversion.convert(f64::NAN) {
-            Err(PlaybackError::NonFiniteValue { value }) if value.is_nan() => {}
-            unexpected => panic!("expected non-finite conversion error, got: {unexpected:?}"),
+    fn irregular_series_catch_up_hold_and_end_after_the_last_timestamp() {
+        let files = testpilot_config::open(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/replayer_config.toml"),
+        )
+        .unwrap();
+        let mut playback = Playback::new(files.scenario).unwrap();
+        let buffer = playback.values.as_ptr();
+        for (seconds, expected) in [
+            (0, [0.5, 0.5]),
+            (5, [16384., 0.5]),
+            (10, [0.5, 0.5]),
+            (15, [-16383., 0.5]),
+            (25, [0.5, 16384.]),
+            (30, [0.5, 0.5]),
+            (35, [0.5, -16383.]),
+            (40, [0.5, 0.5]),
+        ] {
+            let time = Duration::from_secs(seconds);
+            let row = frame_at(&mut playback, time);
+            assert_eq!(row.values(), expected);
+            assert_eq!(row.values().as_ptr(), buffer);
+            assert!(matches!(
+                playback.advance(time).unwrap(),
+                PlaybackStep::Unchanged
+            ));
         }
-        assert_eq!(conversion.convert(100.1), Ok(1.0));
-        assert_eq!(conversion.convert(-100.1), Ok(-1.0));
+        assert!(matches!(
+            playback.advance(Duration::from_secs(41)).unwrap(),
+            PlaybackStep::Complete
+        ));
+        assert!(playback.advance(Duration::from_secs(40)).is_err());
     }
 
     #[test]
-    fn rejects_invalid_affine_ranges() {
+    fn large_jump_retains_two_sample_windows_and_holds_shorter_series() {
+        use std::fs::{self, File};
+        use std::io::{BufWriter, Write};
+
+        let directory = std::env::temp_dir().join(format!("testpilot-jump-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let config = directory.join("config.toml");
+        fs::write(
+            &config,
+            r#"format_version = 1
+    input_file = "scenario.csv"
+    [inject.0]
+    name = "fast"
+    variable = "L:FAST"
+    source_range = [0, 20000]
+    simulator_range = [0, 20000]
+    [inject.1]
+    name = "short"
+    variable = "L:SHORT"
+    source_range = [0, 1]
+    simulator_range = [0, 1]
+    "#,
+        )
+        .unwrap();
+        let mut csv = BufWriter::new(File::create(directory.join("scenario.csv")).unwrap());
+        writeln!(csv, "fast.time,fast.value,short.time,short.value").unwrap();
+        writeln!(csv, "0,0,0,0").unwrap();
+        writeln!(csv, "1,1,5,1").unwrap();
+        for n in 2..=20_000 {
+            writeln!(csv, "{n},{n},,").unwrap();
+        }
+        csv.flush().unwrap();
+        drop(csv);
+
+        let files = testpilot_config::open(&config).unwrap();
+        let mut playback = Playback::new(files.scenario).unwrap();
+        let initial = (playback.signals.capacity(), playback.values.capacity());
+        assert_eq!(frame_at(&mut playback, Duration::ZERO).values(), [0., 0.]);
+        let jump = Duration::from_millis(19_999_500);
+        assert_eq!(frame_at(&mut playback, jump).values(), [19_999.5, 1.]);
+        assert!(matches!(
+            playback.advance(jump).unwrap(),
+            PlaybackStep::Unchanged
+        ));
         assert_eq!(
-            AffineRange::new([0.0, 0.0], [-1.0, 1.0]),
-            Err(PlaybackError::InvalidRange {
-                name: "source",
-                reason: "lower endpoint must be less than upper endpoint"
-            })
+            frame_at(&mut playback, Duration::from_secs(20_000)).values(),
+            [20_000., 1.]
         );
+        assert!(matches!(
+            playback.advance(Duration::from_secs(20_001)).unwrap(),
+            PlaybackStep::Complete
+        ));
         assert_eq!(
-            AffineRange::new([0.0, f64::INFINITY], [-1.0, 1.0]),
-            Err(PlaybackError::InvalidRange {
-                name: "source",
-                reason: "endpoints must be finite"
-            })
+            (playback.signals.capacity(), playback.values.capacity()),
+            initial
         );
-        assert_eq!(
-            AffineRange::new([0.0, 1.0], [1.0, 1.0]),
-            Err(PlaybackError::InvalidRange {
-                name: "target",
-                reason: "lower endpoint must be less than upper endpoint"
-            })
-        );
-        let conversion = AffineRange::new([0.0, 1.0], [-f64::MAX, f64::MAX])
-            .unwrap_or_else(|error| panic!("valid conversion rejected: {error}"));
-        assert_eq!(
-            conversion.convert(0.5),
-            Err(PlaybackError::ArithmeticOverflow)
-        );
+        drop(playback);
+        fs::remove_dir_all(directory).unwrap();
     }
 }

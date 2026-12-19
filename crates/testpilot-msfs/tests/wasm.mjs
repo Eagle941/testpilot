@@ -131,6 +131,7 @@ ${setup ? "[initialisation]\nflaps = 1" : ""}
         wasm.free(point);
     }
     return {
+        work,
         locals,
         calls,
         shutdown,
@@ -168,6 +169,32 @@ for (const status of [2, -1]) {
         assert.equal(sim.telemetry(), "alt.time,alt.value,x.time,x.value\n0,12345,0,2\n1,12345,1,3\n");
     });
 }
+
+test("mixed frames check wind conversion before writing the first control", t => {
+    const sim = gauge(t, { input: "WIND:X" });
+    writeFileSync(join(sim.work, "scenario.csv"), "x.time,x.value,w.time,w.value\n0,0.1000000001,0,0\n1,3,1,2e38\n");
+    writeFileSync(join(sim.work, "replayer_config.toml"), `
+format_version = 1
+input_file = "scenario.csv"
+[inject.0]
+name = "x"
+variable = "L:TEST"
+source_range = [0, 5]
+simulator_range = [0, 5]
+[inject.1]
+name = "w"
+variable = "WIND:X"
+source_range = [0, 2e38]
+simulator_range = [0, 2e38]
+`);
+    sim.locals[ARMED] = 1;
+    sim.update(4);
+    assert.match(sim.log(), /WIND:X.*finite f32 feet\/second/);
+    assert.equal(sim.calls.filter(name => name === "TEST").length, 1);
+    assert.equal(sim.locals.TEST, Math.fround(0.1000000001));
+    assert.equal(sim.locals[ARMED], 0);
+    assert.equal(sim.telemetry(), "x.time,x.value,w.time,w.value\n0,0.1,0,0\n");
+});
 
 test("calculator status zero fails even with a populated clock result", t => {
     const sim = gauge(t, { status: 0 });

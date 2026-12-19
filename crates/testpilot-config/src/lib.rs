@@ -13,6 +13,7 @@
     )
 )]
 
+use config::Config;
 use std::path::Path;
 
 mod config;
@@ -20,8 +21,8 @@ mod error;
 mod scenario;
 
 pub use config::{
-    Altitude, Config, InitialisationConfig, InjectionConfig, LandingGear, Longitudinal,
-    MassBalance, RecordingConfig, WIND_AXES, valid_variable_component,
+    Altitude, InitialisationConfig, InjectionConfig, LandingGear, Longitudinal, MassBalance,
+    RecordingConfig, WIND_AXES, valid_variable_component,
 };
 pub use error::{ConfigError, InputError, ScenarioError};
 pub use scenario::{Sample, ScenarioCsv, SignalReader};
@@ -29,9 +30,11 @@ pub use scenario::{Sample, ScenarioCsv, SignalReader};
 /// A validated configuration and its independently sampled input streams.
 #[derive(Debug)]
 pub struct ReplayFiles {
-    /// Ordered settings from the TOML file.
-    pub config: Config,
-    /// CSV streams in the same order as the injection settings.
+    /// Requested aircraft setup before playback.
+    pub initialisation: Option<InitialisationConfig>,
+    /// Recording definitions in numeric order.
+    pub record: Vec<RecordingConfig>,
+    /// Each CSV stream owns the injection definition used to open it.
     pub scenario: ScenarioCsv,
 }
 
@@ -40,11 +43,15 @@ pub fn open(path: impl AsRef<Path>) -> Result<ReplayFiles, InputError> {
     let path = path.as_ref();
     let config = Config::read(path)?;
     let scenario_path = path.with_file_name(&config.input_file);
-    let scenario = ScenarioCsv::open(&scenario_path, &config.inject).map_err(|source| {
+    let scenario = ScenarioCsv::open(&scenario_path, config.inject).map_err(|source| {
         InputError::Scenario {
             path: scenario_path,
             source,
         }
     })?;
-    Ok(ReplayFiles { config, scenario })
+    Ok(ReplayFiles {
+        initialisation: config.initialisation,
+        record: config.record,
+        scenario,
+    })
 }

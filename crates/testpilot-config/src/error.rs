@@ -71,6 +71,13 @@ pub enum ConfigError {
     #[error("duplicate injection signal `{name}` at inject.{index}")]
     DuplicateInjectionSignal { index: usize, name: String },
 
+    #[error("wind destination {variable} is assigned to both {first} and {second}")]
+    DuplicateWind {
+        variable: String,
+        first: String,
+        second: String,
+    },
+
     #[error("name at record.{index} must not be empty")]
     EmptyRecordingName { index: usize },
 
@@ -206,9 +213,9 @@ pub enum ScenarioError {
     #[error("value {value} for signal `{signal}` is outside source_range [{minimum}, {maximum}]{line_suffix}", line_suffix = format_line(*line))]
     ValueOutsideSourceRange {
         signal: String,
-        value: f64,
-        minimum: f64,
-        maximum: f64,
+        value: f32,
+        minimum: f32,
+        maximum: f32,
         line: Option<u64>,
     },
 

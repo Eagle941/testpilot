@@ -412,8 +412,11 @@ fn omitting_speed_performs_no_throttle_io_and_csv_throttle_takes_over_normally()
     let settled = last_write(&simulator.borrow(), THROTTLE_EVENTS[0]);
     simulator.borrow_mut().clear_operations();
     runtime.pre_update().unwrap();
-    let csv_command = -16383.0 + 38.0 * 32767.0 / 123.5;
-    assert!((last_write(&simulator.borrow(), THROTTLE_EVENTS[0]) - csv_command).abs() < 1e-9);
+    let csv_command = f64::from((-16383.0_f64 + 38.0 * 32767.0 / 123.5) as f32);
+    assert_eq!(
+        last_write(&simulator.borrow(), THROTTLE_EVENTS[0]),
+        csv_command
+    );
     assert!((settled - csv_command).abs() > 1.0);
     assert!(!writes_to(&simulator, THROTTLE_EVENTS[1]));
     assert!(!writes_to(&simulator, CALIBRATED_AIRSPEED));

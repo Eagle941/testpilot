@@ -192,6 +192,18 @@ impl Config {
             .into_iter()
             .map(|(i, input)| input.validate(i, &mut signals))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut wind_signals = [None; WIND_AXES.len()];
+        for input in &inject {
+            if let Some(axis) = input.wind_axis()
+                && let Some(first) = wind_signals[axis].replace(input.name.as_str())
+            {
+                return Err(ConfigError::DuplicateWind {
+                    variable: input.variable.clone(),
+                    first: first.to_owned(),
+                    second: input.name.clone(),
+                });
+            }
+        }
         let mut outputs = HashSet::new();
         let record = Self::ordered_entries("record", raw.record)?
             .into_iter()
@@ -321,19 +333,19 @@ pub struct InjectionConfig {
     pub name: String,
     /// Prefixed simulator destination, such as `K:AXIS_ELEVATOR_SET`.
     pub variable: String,
-    /// Inclusive, strictly increasing valid range for source values.
+    /// Inclusive, strictly increasing source range with a finite width.
     #[serde(deserialize_with = "deserialize_range")]
-    pub source_range: [f64; 2],
+    pub source_range: [f32; 2],
     /// Finite, strictly increasing endpoints in simulator units.
     #[serde(deserialize_with = "deserialize_range")]
-    pub simulator_range: [f64; 2],
+    pub simulator_range: [f32; 2],
 }
 
 /// TOML can leave extra elements unread when deserializing directly into an array.
 fn deserialize_range<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<[f64; 2], D::Error> {
-    let endpoints = Vec::<f64>::deserialize(deserializer)?;
+) -> Result<[f32; 2], D::Error> {
+    let endpoints = Vec::<f32>::deserialize(deserializer)?;
     let len = endpoints.len();
     endpoints
         .try_into()
@@ -341,6 +353,11 @@ fn deserialize_range<'de, D: serde::Deserializer<'de>>(
 }
 
 impl InjectionConfig {
+    /// Index in the north/east/down wind vector, absent for ordinary simulator writes.
+    pub fn wind_axis(&self) -> Option<usize> {
+        WIND_AXES.iter().position(|&name| name == self.variable)
+    }
+
     /// Validates a deserialized injection config before accepting it.
     fn validate(self, index: usize, signals: &mut HashSet<String>) -> Result<Self, ConfigError> {
         if self.name.is_empty() {
@@ -355,6 +372,14 @@ impl InjectionConfig {
         }
 
         Self::validate_increasing_range(index, "source_range", self.source_range)?;
+        let [low, high] = self.source_range;
+        if !(high - low).is_finite() {
+            return Err(ConfigError::InvalidInjectionRange {
+                index,
+                field: "source_range",
+                reason: "range width must be finite",
+            });
+        }
         Self::validate_increasing_range(index, "simulator_range", self.simulator_range)?;
 
         Ok(self)
@@ -367,7 +392,7 @@ impl InjectionConfig {
     fn validate_increasing_range(
         index: usize,
         field: &'static str,
-        range: [f64; 2],
+        range: [f32; 2],
     ) -> Result<(), ConfigError> {
         if !range.iter().all(|endpoint| endpoint.is_finite()) {
             return Err(ConfigError::InvalidInjectionRange {
@@ -1312,6 +1337,9 @@ unit = "position"
                 "[-100.0, inf]",
                 "[100.0, -100.0]",
                 "[1.0, 1.0]",
+                "[1.0, 1.00000001]", // collapses to one endpoint in f32
+                "[0.0, 1e39]",       // overflows f32
+                "[-1e39, 0.0]",
             ] {
                 assert_error(
                     &VALID_CONFIG.replacen(
@@ -1326,6 +1354,24 @@ unit = "position"
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_source_ranges_require_a_finite_width() {
+        let wide = "[-2e38, 2e38]";
+        let source = VALID_CONFIG.replacen("[-100.0, 100.0]", wide, 1);
+        assert!(matches!(
+            Config::parse(&source),
+            Err(ConfigError::InvalidInjectionRange {
+                index: 0,
+                field: "source_range",
+                ..
+            })
+        ));
+
+        let target = VALID_CONFIG.replacen("[-1.0, 1.0]", wide, 1);
+        let config = Config::parse(&target).unwrap();
+        assert_eq!(config.inject[0].simulator_range, [-2e38, 2e38]);
     }
 
     #[test]
