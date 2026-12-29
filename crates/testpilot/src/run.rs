@@ -4,8 +4,8 @@ use std::time::{Duration, SystemTime};
 use crate::aircraft::{self, SelectedAircraft};
 use testpilot_config::RecordingConfig;
 use testpilot_core::{
-    Playback, PlaybackError, PlaybackStep, Progress as AircraftProgress, RecordingError, Simulator,
-    Telemetry,
+    InjectionError, Playback, PlaybackError, PlaybackStep, Progress as AircraftProgress,
+    RecordingError, Simulator, Telemetry,
 };
 
 /// Outcome of one active update.
@@ -62,7 +62,18 @@ impl Run {
             .unwrap_or(Path::new("."))
             .to_owned();
         let playback = Playback::new(scenario)?;
-        let aircraft = aircraft::detect(simulator, initialisation, now);
+        let aircraft = aircraft::detect(simulator, initialisation, now)?;
+        // The atmosphere callback holds this command throughout setup. All other
+        // inputs and telemetry wait for the first running update at time zero.
+        if let Some(wind) = playback.wind() {
+            println!("TESTPILOT: wind first sample N/E/D (m/s)={wind:.3?}");
+            simulator.write_wind(wind).map_err(InjectionError::Wind)?;
+        } else {
+            println!(
+                "TESTPILOT: wind stays calm, no WIND inputs in {}",
+                path.display()
+            );
+        }
         Ok(Self {
             playback,
             phase: Phase::Initialising {

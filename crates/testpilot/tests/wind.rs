@@ -175,19 +175,22 @@ impl Fixture {
         assert_eq!(self.io.clock_reads.get(), reads + 1);
     }
 
-    fn arm(&mut self) {
+    fn arm(&mut self, initial_wind: [f32; 3]) {
         assert_eq!(self.io.wind_writes.get(), 1);
         assert_eq!(self.io.wind.get(), [0.0; 3]);
         self.io.armed.set(1.0);
         self.frame(100.0); // Idle -> Initialising
-        assert_eq!(self.io.wind.get(), [0.0; 3]);
+        assert_eq!(self.io.wind.get(), initial_wind);
+        assert_eq!(self.io.wind_writes.get(), 2);
+        assert!(self.telemetry_path().is_none());
         self.frame(101.0); // Initialising -> Running, no playback yet
-        assert_eq!(self.io.wind.get(), [0.0; 3]);
+        assert_eq!(self.io.wind.get(), initial_wind);
+        assert_eq!(self.io.wind_writes.get(), 2);
+        assert_eq!(self.io.control_writes.get(), 0);
     }
 
     fn start(&mut self) {
-        self.arm();
-        assert_eq!(self.io.wind_writes.get(), 1);
+        self.arm([0.0, 5.0, -5.0]);
         self.frame(102.0); // t = 0
         assert_eq!(self.io.wind.get(), [0.0, 5.0, -5.0]);
         self.frame(102.125); // interpolate between irregular samples
@@ -203,7 +206,7 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn irregular_wind_playback_is_calm_before_running_and_after_completion() {
+fn irregular_wind_holds_the_first_sample_until_replay_and_clears_on_completion() {
     let mut fixture = Fixture::new();
     fixture.start();
     fixture.io.armed.set(0.0); // active runs still ignore arming changes
@@ -228,6 +231,87 @@ fn irregular_wind_playback_is_calm_before_running_and_after_completion() {
 }
 
 #[test]
+fn stopping_during_initialisation_clears_scaled_wind_without_playing_controls() {
+    let mut fixture = Fixture::with_config(
+        r#"format_version = 1
+input_file = "scenario.csv"
+
+[inject.0]
+name = "x"
+variable = "L:CONTROL"
+
+[inject.1]
+name = "y"
+variable = "WIND:Z"
+source_range = [0, 10]
+simulator_range = [-8, 4]
+"#,
+    );
+    fixture.io.armed.set(1.0);
+    fixture.frame(100.0);
+    // The first y sample is 5, halfway between the configured endpoints.
+    assert_eq!(fixture.io.wind.get(), [0.0, 0.0, -2.0]);
+    fixture.runtime.stop().unwrap();
+    assert_eq!(fixture.io.wind.get(), [0.0; 3]);
+    assert_eq!(fixture.io.armed.get(), 0.0);
+    assert_eq!(fixture.io.control_writes.get(), 0);
+    assert!(fixture.telemetry_path().is_none());
+}
+
+#[test]
+fn runs_without_wind_issue_no_wind_commands_during_setup_or_playback() {
+    let mut fixture = Fixture::with_config(
+        r#"format_version = 1
+input_file = "scenario.csv"
+[inject.0]
+name = "x"
+variable = "L:CONTROL"
+"#,
+    );
+    fixture.io.armed.set(1.0);
+    for time in [100.0, 101.0, 102.0] {
+        fixture.frame(time);
+        assert_eq!(fixture.io.wind_writes.get(), 1); // Startup only.
+        assert_eq!(fixture.io.wind.get(), [0.0; 3]);
+    }
+    assert_eq!(fixture.io.control_writes.get(), 1);
+}
+
+#[test]
+fn direct_wind_and_scaled_controls_interpolate_and_record_in_simulator_units() {
+    let config = r#"format_version = 1
+input_file = "scenario.csv"
+
+[inject.0]
+name = "x"
+variable = "WIND:X"
+
+[inject.1]
+name = "y"
+variable = "L:CONTROL"
+source_range = [-10, 10]
+simulator_range = [-100, 100]
+
+[inject.2]
+name = "z"
+variable = "WIND:Z"
+"#;
+    let mut fixture = Fixture::with_config(config);
+    fixture.arm([0.0, 0.0, -5.0]);
+    fixture.frame(102.0);
+    fixture.frame(102.125);
+    assert_eq!(fixture.io.wind.get(), [10.0, 0.0, -5.0]);
+    assert_eq!(fixture.io.control_writes.get(), 2);
+    fixture.runtime.stop().unwrap();
+    assert_eq!(
+        fixture.telemetry(),
+        "x.time,x.value,y.time,y.value,z.time,z.value\n\
+         0,0,0,50,0,-5\n\
+         0.125,10,0.125,50,0.125,-5\n"
+    );
+}
+
+#[test]
 fn telemetry_and_wind_commands_share_the_same_f32_values() {
     let config = CONFIG.replace("WIND:Y", "K:AXIS_ELEVATOR_SET");
     let mut fixture = Fixture::with_config(&config);
@@ -239,7 +323,7 @@ fn telemetry_and_wind_commands_share_the_same_f32_values() {
         ),
     )
     .unwrap();
-    fixture.arm();
+    fixture.arm([0.1, 0.0, -0.1]);
     fixture.frame(102.0);
     assert_eq!(fixture.io.wind.get(), [0.1, 0.0, -0.1]);
     fixture.runtime.stop().unwrap();
@@ -298,7 +382,9 @@ fn invalid_wind_prevents_all_control_writes_in_any_configuration_position() {
         let mut rejected = [0.; 3];
         rejected[axis] = 2e38;
         fixture.io.rejected_vector.set(Some(rejected));
-        fixture.arm();
+        let mut initial = [0.0; 3];
+        initial[axis] = 1.0;
+        fixture.arm(initial);
         fixture.frame(102.0);
         assert_eq!(fixture.io.control_writes.get(), 2);
         fixture.io.time.set(103.0);
@@ -308,7 +394,7 @@ fn invalid_wind_prevents_all_control_writes_in_any_configuration_position() {
             Some(InjectionError::Wind(_))
         ));
         assert_eq!(fixture.io.control_writes.get(), 2);
-        assert_eq!(fixture.io.wind_writes.get(), 3); // Startup, first frame and cleanup.
+        assert_eq!(fixture.io.wind_writes.get(), 4); // Startup, setup, first frame and cleanup.
         assert_eq!(fixture.io.wind.get(), [0.0; 3]);
         assert_eq!(fixture.io.armed.get(), 0.0);
         assert_eq!(fixture.telemetry().lines().count(), 2);
@@ -363,13 +449,19 @@ fn rearming_the_same_runtime_reloads_config_and_does_not_retain_unconfigured_axe
     let config = fixture.directory.join("replayer_config.toml");
     let text = fs::read_to_string(&config).unwrap();
     fs::write(config, text.split("[inject.1]").next().unwrap()).unwrap();
+    fs::write(
+        fixture.directory.join("scenario.csv"),
+        "x.time,x.value\n0,8\n0.25,20\n",
+    )
+    .unwrap();
     fixture.io.armed.set(1.0);
     fixture.frame(200.0);
+    assert_eq!(fixture.io.wind.get(), [8.0, 0.0, 0.0]);
     fixture.frame(201.0);
-    assert_eq!(fixture.io.wind.get(), [0.0; 3]);
+    assert_eq!(fixture.io.wind.get(), [8.0, 0.0, 0.0]);
     fixture.frame(202.0);
     fixture.frame(202.125);
-    assert_eq!(fixture.io.wind.get(), [10.0, 0.0, 0.0]);
+    assert_eq!(fixture.io.wind.get(), [14.0, 0.0, 0.0]);
     assert!(fixture.directory.join("completed.csv").is_file());
 }
 
@@ -389,9 +481,25 @@ fn malformed_later_scenario_sample_clears_previous_wind_and_retains_partial_capt
 }
 
 #[test]
-fn a_rejected_first_wind_command_cleans_up_and_allows_rearming() {
+fn a_rejected_initial_wind_command_disarms_before_controls_or_telemetry() {
+    let mut fixture = Fixture::with_config(&CONFIG.replace("WIND:X", "L:CONTROL"));
+    fixture.io.wind_failure.set(true);
+    fixture.io.armed.set(1.0);
+    let error = fixture.runtime.pre_update().unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<InjectionError>(),
+        Some(InjectionError::Wind(_))
+    ));
+    assert_eq!(fixture.io.armed.get(), 0.0);
+    assert_eq!(fixture.io.wind.get(), [0.0; 3]);
+    assert_eq!(fixture.io.control_writes.get(), 0);
+    assert!(fixture.telemetry_path().is_none());
+}
+
+#[test]
+fn a_rejected_first_replay_frame_clears_held_wind_and_allows_rearming() {
     let mut fixture = Fixture::new();
-    fixture.arm();
+    fixture.arm([0.0, 5.0, -5.0]);
     fixture.io.wind_failure.set(true);
     fixture.io.time.set(102.0);
     let error = fixture.runtime.pre_update().unwrap_err();
@@ -428,7 +536,7 @@ fn mixed_wind_and_event_failures_clear_wind_without_recording_the_failed_frame()
     for failure in [Failure::Event, Failure::Wind] {
         let config = CONFIG.replace("WIND:Z", "K:AXIS_ELEVATOR_SET");
         let mut fixture = Fixture::with_config(&config);
-        fixture.arm();
+        fixture.arm([0.0, 5.0, 0.0]);
         fixture.frame(102.0);
         fixture.frame(102.125);
         let previous = fixture.io.wind.get();

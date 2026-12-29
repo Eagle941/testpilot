@@ -14,7 +14,10 @@ const module = new WebAssembly.Module(
 const PRE_INSTALL = 2, POST_INSTALL = 3, PRE_UPDATE = 6, PRE_KILL = 12, POST_KILL = 13;
 const ARMED = "REPLAYER_ARMED";
 
-function gauge(t, { input = "L:TEST", setup = false, status = 1, modelAvailable = true, faultAt } = {}) {
+function gauge(t, {
+    input = "L:TEST", setup = "", simvars = {}, setters = [],
+    status = 1, modelAvailable = true, faultAt, primeWind = input === "WIND:X",
+} = {}) {
     const work = mkdtempSync(join(tmpdir(), "testpilot-"));
     const log = join(work, "gauge.log");
     const stdout = openSync(log, "w");
@@ -41,12 +44,12 @@ simulator_range = [-5.0, 5.0]
 name = "alt"
 variable = "A:PLANE ALTITUDE"
 unit = "feet"
-${setup ? "[initialisation]\nflaps = 1" : ""}
+${setup ? "[initialisation]\n" + setup : ""}
 `);
 
     const wasi = new WASI({ version: "preview1", preopens: { "/work": work }, stdout });
     const locals = {
-        [ARMED]: 0, TEST: 0, A32NX_IS_READY: 1,
+        [ARMED]: 0, TEST: 0, A32NX_IS_READY: 1, A32NX_HYD_TRIM_WHEEL_PERCENT: 22,
         A32NX_IS_FLAPS_MOVING: 0, A32NX_IS_SLATS_MOVING: 0,
     };
     const names = Object.keys(locals);
@@ -92,10 +95,15 @@ ${setup ? "[initialisation]\nflaps = 1" : ""}
                 assert.notEqual(text, 0);
                 assert.equal(memory().readUInt32LE(text), 0);
                 if (modelAvailable) memory().writeUInt32LE(model, text);
+            } else if (Object.hasOwn(simvars, expression)) {
+                memory().writeDoubleLE(simvars[expression], number);
             } else if (expression === "(A:PLANE ALTITUDE, feet)") {
                 memory().writeDoubleLE(12345, number);
             } else {
-                assert.match(expression, /^([23] \(>K:AXIS_ELEVATOR_SET\)|0 \(>K:FLAPS_1\))$/);
+                const write = /^(-?\d+(?:\.\d+)?) \(>(.+)\)$/.exec(expression);
+                if (!write || !setters.includes(write[2])) {
+                    assert.match(expression, /^([23] \(>K:AXIS_ELEVATOR_SET\)|0 \(>K:FLAPS_1\))$/);
+                }
                 assert.equal(number, 0);
                 assert.equal(text, 0);
             }
@@ -122,23 +130,37 @@ ${setup ? "[initialisation]\nflaps = 1" : ""}
         event(POST_KILL);
         wasm.free(model);
     };
-    if (input === "WIND:X") {
-        // A valid callback makes the first nonzero wind command available.
+    // One valid atmosphere point returns east, up and north wind in ft/s.
+    function sampleWind() {
         const point = wasm.malloc(308 + 12 + 4);
         memory().fill(0, point, point + 308);
         memory().writeFloatLE(0.0017, point + 92);
         wasm.process_atmosphere_points_callback(1, point, 308, point + 308, point + 320);
+        const wind = [0, 4, 8].map(offset => memory().readFloatLE(point + 308 + offset));
         wasm.free(point);
+        return wind;
+    }
+    if (primeWind) {
+        // A valid callback makes the first nonzero wind command available.
+        sampleWind();
     }
     return {
         work,
         locals,
         calls,
+        sampleWind,
         shutdown,
         log: () => readFileSync(log, "utf8"),
         failedWrites,
+        emptyAtmosphere() {
+            wasm.process_atmosphere_points_callback(0, 0, 0, 0, 0);
+        },
         failAtmosphere() {
             wasm.process_atmosphere_points_callback(-1, 0, 0, 0, 0);
+        },
+        updateAt(seconds) {
+            frame = seconds;
+            event(PRE_UPDATE);
         },
         update(count = 1) {
             for (let i = 0; i < count; i++) {
@@ -169,6 +191,114 @@ for (const status of [2, -1]) {
         assert.equal(sim.telemetry(), "alt.time,alt.value,x.time,x.value\n0,12345,0,2\n1,12345,1,3\n");
     });
 }
+
+test("a scenario without wind reports calm once even with a working callback", t => {
+    const sim = gauge(t);
+    sim.sampleWind();
+    sim.locals[ARMED] = 1;
+    sim.update(8);
+    assert.match(sim.log(), /wind stays calm, no WIND inputs in \/work\/replayer_config.toml/);
+    assert.equal(sim.log().match(/process_atmosphere_points_callback/g)?.length, 1);
+});
+
+for (const calls of [0, 1]) {
+    test(`rejected wind reports ${calls} callback calls and no valid batches`, t => {
+        const sim = gauge(t, { input: "WIND:X", primeWind: false });
+        sim.update();
+        if (calls) sim.emptyAtmosphere();
+        sim.locals[ARMED] = 1;
+        sim.update();
+        assert.match(sim.log(), /waiting for nonempty process_atmosphere_points_callback, calls=0/);
+        assert.ok(sim.log().includes(`process_atmosphere_points_callback calls=${calls} valid_batches=0`));
+        assert.match(sim.log(), /wind injection requires a working atmosphere callback/);
+        assert.equal(sim.locals[ARMED], 0);
+        assert.equal(sim.telemetry(), undefined);
+    });
+}
+
+test("wind diagnostics distinguish the requested vector, stale output and new batches", t => {
+    const sim = gauge(t, { primeWind: true });
+    writeFileSync(join(sim.work, "replayer_config.toml"), `
+format_version = 1
+input_file = "scenario.csv"
+[inject.0]
+name = "wind_north"
+variable = "WIND:X"
+[inject.1]
+name = "wind_east"
+variable = "WIND:Y"
+[inject.2]
+name = "wind_down"
+variable = "WIND:Z"
+`);
+    writeFileSync(join(sim.work, "scenario.csv"),
+        "wind_north.time,wind_north.value,wind_east.time,wind_east.value,wind_down.time,wind_down.value\n" +
+        "0,-28.046301,0,9.2871504,0,0.27705899\n10,-28.046301,10,9.2871504,10,0.27705899\n");
+    sim.locals[ARMED] = 1;
+    sim.updateAt(10);
+    assert.ok(sim.log().includes("wind first sample N/E/D (m/s)=[-28.046, 9.287, 0.277]"));
+    sim.updateAt(11);
+    const vector = "[30.470, -0.909, -92.015]";
+    assert.match(sim.log(), /calls=1 new_batches=0.*last_output=\[0.000, 0.000, 0.000\]/);
+    assert.ok(sim.log().includes(`E/U/N (ft/s) command=${vector}`));
+    const before = sim.log();
+    for (let i = 0; i < 20; i++) {
+        const output = sim.sampleWind().map(value => value.toFixed(3));
+        assert.equal(`[${output.join(", ")}]`, vector);
+        sim.updateAt(11.25);
+    }
+    assert.equal(sim.log(), before, "no logging in the callback or while paused");
+    sim.updateAt(12);
+    assert.match(sim.log(), /calls=21 new_batches=20 last_points=1 stride=308 density\[0\]=0.0017000/);
+    assert.ok(sim.log().includes(`command=${vector} last_output=${vector}`));
+    assert.equal(sim.calls.filter(s => s === "(E:SIMULATION TIME, seconds)").length, 23);
+    sim.updateAt(22);
+    assert.deepEqual(sim.sampleWind(), [0, 0, 0]);
+    sim.updateAt(23);
+    const stopped = sim.log();
+    assert.match(stopped, /sim_time=23.000s.*command=\[0.000, 0.000, 0.000\]/);
+    sim.update(5);
+    assert.equal(sim.log(), stopped);
+});
+
+test("wind holds the first sample through aircraft setup and starts replay at zero", t => {
+    const sim = gauge(t, { input: "WIND:X", setup: "flaps = 1" });
+    const north = () => sim.sampleWind()[2];
+    const feetPerSecond = mps => Math.fround(mps / Math.fround(0.3048));
+    assert.equal(north(), 0);
+    sim.locals.A32NX_IS_FLAPS_MOVING = 1;
+    sim.locals[ARMED] = 1;
+    for (const time of [10, 11, 11, 25, 45]) {
+        sim.updateAt(time);
+        assert.equal(north(), feetPerSecond(2));
+        assert.equal(sim.telemetry(), undefined);
+    }
+    assert.ok(sim.calls.includes("0 (>K:FLAPS_1)"));
+    sim.locals.A32NX_IS_FLAPS_MOVING = 0;
+    sim.updateAt(46);
+    assert.equal(north(), feetPerSecond(2));
+    assert.ok(!sim.calls.includes("(A:PLANE ALTITUDE, feet)"));
+    sim.updateAt(50);
+    assert.equal(north(), feetPerSecond(2));
+    sim.updateAt(50.5);
+    assert.equal(north(), feetPerSecond(2.5));
+    sim.updateAt(52);
+    assert.equal(north(), 0);
+    assert.equal(sim.telemetry(), "alt.time,alt.value,x.time,x.value\n0,12345,0,2\n0.5,12345,0.5,2.5\n");
+});
+
+test("an aircraft setup timeout clears the held wind before playback", t => {
+    const sim = gauge(t, { input: "WIND:X", setup: "flaps = 1" });
+    sim.locals.A32NX_IS_FLAPS_MOVING = 1;
+    sim.locals[ARMED] = 1;
+    sim.update(2);
+    assert.ok(sim.sampleWind()[2] > 0);
+    sim.updateAt(61);
+    assert.match(sim.log(), /initialisation timed out/);
+    assert.equal(sim.sampleWind()[2], 0);
+    assert.equal(sim.locals[ARMED], 0);
+    assert.equal(sim.telemetry(), undefined);
+});
 
 test("mixed frames check wind conversion before writing the first control", t => {
     const sim = gauge(t, { input: "WIND:X" });
@@ -205,13 +335,75 @@ test("calculator status zero fails even with a populated clock result", t => {
 });
 
 test("calculator success without a model string skips aircraft setup", t => {
-    const sim = gauge(t, { setup: true, modelAvailable: false });
+    const sim = gauge(t, { setup: "flaps = 1", modelAvailable: false });
     sim.locals[ARMED] = 1;
     sim.update(3);
     assert.ok(sim.calls.includes("(A:ATC MODEL, string)"));
     assert.ok(!sim.calls.includes("A32NX_IS_READY"));
     assert.match(sim.log(), /skipping setup for unsupported or unidentified aircraft/);
     assert.equal(sim.locals.TEST, 2);
+});
+
+test("non-finite A20N readiness aborts arming instead of skipping setup", t => {
+    const sim = gauge(t, { setup: "flaps = 1" });
+    sim.locals.A32NX_IS_READY = NaN;
+    sim.locals[ARMED] = 1;
+    sim.update(5);
+    assert.match(sim.log(), /non-finite.*L:A32NX_IS_READY/);
+    assert.equal(sim.locals[ARMED], 0);
+    assert.equal(sim.locals.TEST, 0);
+    assert.equal(sim.telemetry(), undefined);
+    sim.locals.A32NX_IS_READY = 1;
+    sim.locals[ARMED] = 1;
+    sim.update(3);
+    assert.ok(sim.calls.includes("0 (>K:FLAPS_1)"));
+    assert.equal(sim.locals.TEST, 2);
+});
+
+test("deadline immediately after second pitch release leaves the gauge usable", t => {
+    const simvars = {
+        "(A:PLANE PITCH DEGREES, degrees)": -0.2,
+        "(A:PLANE BANK DEGREES, degrees)": 0,
+        "(A:ROTATION VELOCITY BODY X, degree per second)": 0,
+        "(A:ROTATION VELOCITY BODY Z, degree per second)": 0,
+        "(A:SIM ON GROUND, bool)": 0,
+        "(A:AIRSPEED INDICATED, knots)": 133,
+    };
+    const sim = gauge(t, {
+        setup: "geometric_height = 505.0\ncalibrated_airspeed = 133.0\npitch = 0.2",
+        simvars,
+        setters: [
+            "A:PLANE PITCH DEGREES, degrees", "A:PLANE BANK DEGREES, degrees",
+            "A:ROTATION VELOCITY BODY X, degree per second",
+            "A:ROTATION VELOCITY BODY Z, degree per second",
+            "A:PLANE ALTITUDE, feet", "A:AIRSPEED INDICATED, knots",
+            "K:THROTTLE1_AXIS_SET_EX1", "K:THROTTLE2_AXIS_SET_EX1",
+            "K:AXIS_ELEVATOR_SET", "K:AXIS_AILERONS_SET",
+        ],
+    });
+    function observe(time, height) {
+        simvars["(A:PLANE ALT ABOVE GROUND, feet)"] = height;
+        simvars["(A:PLANE ALTITUDE, feet)"] = height + 494;
+        sim.updateAt(time);
+    }
+    sim.locals[ARMED] = 1;
+    sim.updateAt(100);
+    // Measure a 16 ft/s descent from the probe altitude.
+    for (let t = 100; t <= 110; t++) observe(t, 2305 - 16 * (t - 100));
+    assert.equal(sim.locals.A32NX_IS_READY, 0);
+    observe(121, 665);
+    assert.equal(sim.locals.A32NX_IS_READY, 1);
+    const beforeTimeout = sim.calls.length;
+    observe(280, 665);
+    const cleanup = sim.calls.slice(beforeTimeout).filter(call => call.includes("(>"));
+    assert.deepEqual(cleanup, ["0 (>K:AXIS_ELEVATOR_SET)", "0 (>K:AXIS_AILERONS_SET)"]);
+    assert.match(sim.log(), /initialisation timed out/);
+    assert.equal(sim.locals[ARMED], 0);
+    assert.equal(sim.telemetry(), undefined);
+    sim.locals[ARMED] = 1;
+    observe(281, 665);
+    observe(282, 665);
+    assert.equal(sim.locals.A32NX_IS_READY, 0);
 });
 
 test("shutdown reports a callback fault when there is no next frame", t => {
@@ -222,7 +414,7 @@ test("shutdown reports a callback fault when there is no next frame", t => {
 });
 
 test("updates after PreKill are ignored until PostKill retries aircraft release", t => {
-    const sim = gauge(t, { setup: true, faultAt: "0 (>K:FLAPS_1)" });
+    const sim = gauge(t, { setup: "flaps = 1", faultAt: "0 (>K:FLAPS_1)" });
     sim.locals[ARMED] = 1;
     sim.failedWrites.add("A32NX_IS_READY");
     sim.update(2);
@@ -261,7 +453,7 @@ for (const [input, operation] of [
 
 for (const operation of ["(E:SIMULATION TIME, seconds)", "(A:ATC MODEL, string)", "A32NX_IS_READY"]) {
     test(`fault during ${operation} stops the next frame before setup`, t => {
-        const sim = gauge(t, { setup: true, faultAt: operation });
+        const sim = gauge(t, { setup: "flaps = 1", faultAt: operation });
         sim.locals[ARMED] = 1;
         sim.update();
         assert.equal(sim.locals[ARMED], 1);
@@ -298,7 +490,7 @@ test("an idle callback fault blocks arming until a fresh module is loaded", t =>
 });
 
 test("a fault during setup allows aircraft release but prevents playback", t => {
-    const sim = gauge(t, { setup: true, faultAt: "0 (>K:FLAPS_1)" });
+    const sim = gauge(t, { setup: "flaps = 1", faultAt: "0 (>K:FLAPS_1)" });
     sim.locals[ARMED] = 1;
     sim.update(2);
     assert.equal(sim.locals[ARMED], 1);
@@ -311,7 +503,7 @@ test("a fault during setup allows aircraft release but prevents playback", t => 
 });
 
 test("disabled replay retries only the failed aircraft release", t => {
-    const sim = gauge(t, { setup: true, faultAt: "0 (>K:FLAPS_1)" });
+    const sim = gauge(t, { setup: "flaps = 1", faultAt: "0 (>K:FLAPS_1)" });
     sim.failedWrites.add("A32NX_IS_READY");
     sim.locals[ARMED] = 1;
     sim.update(3);

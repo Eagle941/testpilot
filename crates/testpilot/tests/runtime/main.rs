@@ -6,9 +6,15 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use testpilot_a32nx::{InitialisationError, testing::*};
+use testpilot_a32nx::{
+    InitialisationError,
+    testing::{
+        Failure, FakeSimulator, Operation, duration, flight_observations, last_write,
+        lever_simulator, packed, write_operations,
+    },
+};
 use testpilot_config::{Altitude, LandingGear, Longitudinal};
-use testpilot_core::AdapterError;
+use testpilot_core::{AdapterError, Simulator};
 
 type Runtime = testpilot::Runtime<SharedSimulator>;
 mod equipment;
@@ -16,6 +22,81 @@ mod flight;
 mod loading;
 mod replay;
 mod speed;
+
+// Expected simulator interfaces are independent of the production mappings.
+const ARMED_VARIABLE: &str = "L:REPLAYER_ARMED";
+const AIRCRAFT_READY: &str = "L:A32NX_IS_READY";
+const DEVELOPER_STATE: &str = "L:A32NX_DEVELOPER_STATE";
+const CALIBRATED_AIRSPEED: &str = "A:AIRSPEED INDICATED";
+const PLANE_ALTITUDE: &str = "A:PLANE ALTITUDE";
+const PLANE_ALT_ABOVE_GROUND: &str = "A:PLANE ALT ABOVE GROUND";
+const PRESSURE_ALTITUDE: &str = "A:PRESSURE ALTITUDE";
+const VERTICAL_SPEED: &str = "A:VERTICAL SPEED";
+const SIM_ON_GROUND: &str = "A:SIM ON GROUND";
+const AIRSPEED_MACH: &str = "A:AIRSPEED MACH";
+const PITCH: &str = "A:PLANE PITCH DEGREES";
+const BANK: &str = "A:PLANE BANK DEGREES";
+const PITCH_RATE: &str = "A:ROTATION VELOCITY BODY X";
+const ROLL_RATE: &str = "A:ROTATION VELOCITY BODY Z";
+const ATTITUDE_VARIABLES: [&str; 4] = [PITCH, BANK, PITCH_RATE, ROLL_RATE];
+const TRIM_POSITION: &str = "L:A32NX_HYD_TRIM_WHEEL_PERCENT";
+const GEAR_VARIABLES: [&str; 2] = [
+    "L:A32NX_LGCIU_1_DISCRETE_WORD_1",
+    "L:A32NX_LGCIU_2_DISCRETE_WORD_1",
+];
+const DOWN: u32 = (1 << 28) | (0b111 << 22);
+const MOVEMENT_VARIABLES: [&str; 2] = ["L:A32NX_IS_FLAPS_MOVING", "L:A32NX_IS_SLATS_MOVING"];
+const THROTTLE_EVENTS: [&str; 2] = ["K:THROTTLE1_AXIS_SET_EX1", "K:THROTTLE2_AXIS_SET_EX1"];
+const IDLE_AXIS: f64 = -8192.0;
+const STICK_EVENTS: [&str; 2] = ["K:AXIS_ELEVATOR_SET", "K:AXIS_AILERONS_SET"];
+
+#[derive(Debug, Clone)]
+struct SharedSimulator(SimulatorHandle);
+
+type SimulatorHandle = Rc<RefCell<FakeSimulator>>;
+
+impl Simulator for SharedSimulator {
+    fn validate_wind(&self, wind: [f32; 3]) -> Result<(), AdapterError> {
+        self.0.borrow().validate_wind(wind)
+    }
+
+    fn write_wind(&mut self, wind: [f32; 3]) -> Result<(), AdapterError> {
+        self.0.borrow_mut().write_wind(wind)
+    }
+
+    fn read_string(&mut self, variable: &str) -> Result<String, AdapterError> {
+        self.0.borrow_mut().read_string(variable)
+    }
+
+    fn simulation_time(&self) -> Result<Duration, AdapterError> {
+        self.0.borrow().simulation_time()
+    }
+
+    fn write(
+        &mut self,
+        variable: &str,
+        value: f64,
+        unit: Option<&str>,
+    ) -> Result<(), AdapterError> {
+        self.0.borrow_mut().write(variable, value, unit)
+    }
+
+    fn read(&mut self, variable: &str, unit: Option<&str>) -> Result<f64, AdapterError> {
+        self.0.borrow_mut().read(variable, unit)
+    }
+}
+
+fn observations(
+    simulator: &SimulatorHandle,
+    variable: &str,
+    values: impl IntoIterator<Item = f64>,
+) {
+    simulator.borrow_mut().set_reads(variable, values);
+}
+
+fn writes_to(simulator: &SimulatorHandle, variable: &str) -> bool {
+    simulator.borrow().writes_to(variable)
+}
 
 const CONFIG: &str = r#"format_version = 1
 input_file = "scenario.csv"
@@ -170,7 +251,13 @@ fn lever_runtime(settings: &str) -> (Fixture, Runtime, SimulatorHandle) {
     let (input, _) = CONFIG.split_once("[record.0]").unwrap();
     let fixture = Fixture::new(&format!("{input}\n[initialisation]\n{settings}\n"));
 
-    let simulator = lever_simulator();
+    let mut simulator = lever_simulator();
+    simulator
+        .string_reads
+        .extend((0..2).map(|_| Ok("A20N".to_owned())));
+    simulator.queue_reads(AIRCRAFT_READY, [0.0, 1.0]);
+    simulator.queue_reads(ARMED_VARIABLE, [1.0, 1.0]);
+    let simulator = Rc::new(RefCell::new(simulator));
     let runtime = Runtime::new(
         fixture.config_path.clone(),
         SharedSimulator(simulator.clone()),
@@ -184,7 +271,7 @@ const FLIGHT_CONDITION_SETTINGS: &str = "pressure_altitude = 10000.0\ncalibrated
 fn flight_runtime(settings: &str) -> (Fixture, Runtime, SimulatorHandle) {
     let (fixture, runtime, simulator) = lever_runtime(settings);
 
-    flight_observations(&simulator);
+    flight_observations(&mut simulator.borrow_mut());
     (fixture, runtime, simulator)
 }
 
@@ -222,7 +309,7 @@ fn settle_250_knots(
             "A:PLANE BANK DEGREES",
             [-targets.roll.unwrap_or(0.0)],
         );
-        for (variable, _, _) in &ATTITUDE_VARIABLES[2..] {
+        for variable in [PITCH_RATE, ROLL_RATE] {
             observations(simulator, variable, [0.0]);
         }
         for variable in MOVEMENT_VARIABLES {

@@ -19,8 +19,9 @@
 //! and the first density from the last valid batch (`0.002`). If the output
 //! buffers themselves are unsafe to write, the callback leaves them untouched.
 //!
-//! The callback replaces native wind even while replay is idle. A zero command
-//! supplies calm air during idle, initialisation and runs without wind inputs.
+//! The callback replaces native wind even while replay is idle. It holds the
+//! first wind sample during initialisation and supplies calm air while idle
+//! or during runs without wind inputs.
 //! Nonzero commands require a valid, nonempty batch first.
 //!
 //! The first callback fault clears the command and blocks nonzero wind until
@@ -31,6 +32,7 @@ use std::cell::Cell;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::slice;
+use std::time::Duration;
 
 use crate::SimulatorError;
 use crate::error::CallbackError;
@@ -58,6 +60,8 @@ struct State {
     /// The next batch may have a different number of points. Keep one
     /// fallback density from the first point of the last good batch.
     cached_density: f32,
+    /// Last successful output and counters for the gauge to inspect.
+    activity: Activity,
 }
 
 impl Default for State {
@@ -65,6 +69,7 @@ impl Default for State {
         Self {
             status: Status::Waiting,
             cached_density: EMERGENCY_DENSITY,
+            activity: Activity::default(),
         }
     }
 }
@@ -88,11 +93,14 @@ impl State {
         }
         // After a fault, valid batches still pass through their densities.
         // Wind stays calm until the module reloads.
-        let command = match self.status {
-            Status::Ready(command) => command,
-            _ => [0.0; 3],
-        };
-        batch.fill_wind(command);
+        if let Status::Ready(command) = self.status {
+            batch.fill_wind(command);
+            self.activity.batches += 1;
+            self.activity.points = batch.winds.len();
+            self.activity.output = command;
+        } else {
+            batch.fill_wind([0.0; 3]);
+        }
     }
 
     /// Reading the fault never clears it, even after cleanup.
@@ -130,6 +138,91 @@ pub fn atmosphere_fault() -> Option<CallbackError> {
     WIND.get().fault()
 }
 
+/// No logging, retained pointers or extra passes over MSFS buffers in the callback.
+#[derive(Clone, Copy, Debug, Default)]
+struct Activity {
+    /// All invocations, including empty and rejected ones.
+    calls: u64,
+    /// Valid, nonempty batches written before any fault.
+    batches: u64,
+    /// Size of the last valid batch.
+    points: usize,
+    /// East/up/north in ft/s actually supplied to that batch.
+    output: [f32; 3],
+}
+
+/// Gauge-side reporting. Use the existing simulator clock read, even during
+/// initialisation when the held command may go many frames without a write.
+#[derive(Default)]
+pub struct Diagnostics {
+    /// The simulator clock is read through a shared reference.
+    last: Cell<Option<Report>>,
+}
+
+/// Baseline for distinguishing new output from an old batch with the same wind.
+#[derive(Clone, Copy)]
+struct Report {
+    /// Simulator time of the last log line.
+    at: Duration,
+    /// Total callback invocations at that time.
+    calls: u64,
+    /// Valid nonempty batches at that time.
+    batches: u64,
+    /// Include one final report after the wind returns to calm.
+    active: bool,
+}
+
+impl Diagnostics {
+    /// Announce callback availability and the start of wind injection promptly.
+    /// Sample continuing activity once per simulator second.
+    pub fn report(&self, now: Duration) {
+        let state = WIND.get();
+        let Activity {
+            calls,
+            batches,
+            points,
+            output,
+        } = state.activity;
+        let command = match state.status {
+            Status::Waiting => [0.0; 3],
+            Status::Ready(command) => command,
+            Status::Faulted(_) => return, // Reported once by the gauge.
+        };
+        let active = command != [0.0; 3];
+        let last = self.last.get();
+        if let Some(previous) = last {
+            let first_call = previous.calls == 0 && calls > 0;
+            let first_batch = previous.batches == 0 && batches > 0;
+            let started = active && !previous.active;
+            let due = now < previous.at || now - previous.at >= Duration::from_secs(1);
+            let periodic = due && (active || previous.active);
+            if !(first_call || first_batch || started || periodic) {
+                return;
+            }
+        }
+        self.last.set(Some(Report {
+            at: now,
+            calls,
+            batches,
+            active,
+        }));
+        if batches == 0 {
+            println!(
+                "TESTPILOT: wind waiting for nonempty process_atmosphere_points_callback, calls={calls}"
+            );
+            return;
+        }
+        let new_batches = batches - last.map_or(0, |previous| previous.batches);
+        println!(
+            "TESTPILOT: wind sim_time={:.3}s process_atmosphere_points_callback calls={calls} new_batches={new_batches} \
+             last_points={points} stride={RECORD_STRIDE} density[0]={:.7} slugs/ft^3 \
+             E/U/N (ft/s) command={command:.3?} last_output={output:.3?}",
+            now.as_secs_f64(),
+            state.cached_density
+        );
+    }
+}
+
 /// Replace the entire vector only after all north/east/down components in m/s
 /// convert successfully. Clearing always works, even before the first callback.
 pub(crate) fn write_wind(wind: [f32; 3]) -> Result<(), SimulatorError> {
@@ -143,6 +236,10 @@ pub(crate) fn write_wind(wind: [f32; 3]) -> Result<(), SimulatorError> {
     }
 
     if !matches!(state.status, Status::Ready(_)) {
+        println!(
+            "TESTPILOT: wind rejected N/E/D (m/s)={wind:.3?}, process_atmosphere_points_callback calls={} valid_batches={}",
+            state.activity.calls, state.activity.batches
+        );
         return Err(SimulatorError::AtmosphereUnavailable);
     }
     state.status = Status::Ready(prepare_wind(wind)?);
@@ -232,6 +329,7 @@ unsafe fn process_buffers(
     wind: *mut f32,
     density: *mut f32,
 ) {
+    state.activity.calls += 1;
     let count = match validate_outputs(count, records.addr(), stride, wind.addr(), density.addr()) {
         Ok(0) => return,
         Ok(count) => count,
@@ -480,6 +578,31 @@ mod tests {
             unsafe {
                 process_atmosphere_points_callback(-1, null(), 308, null_mut(), null_mut());
             }
+        }
+
+        #[test]
+        fn diagnostics_track_completed_batches_separately_from_commands_and_faults() {
+            reset_for_test();
+            let diagnostics = Diagnostics::default();
+            diagnostics.report(Duration::ZERO);
+            callback();
+            diagnostics.report(Duration::ZERO);
+            assert_eq!(diagnostics.last.get().unwrap().batches, 1);
+            write_wind([2.0, 3.0, 4.0]).unwrap();
+            assert_eq!(WIND.get().activity.output, [0.0; 3]);
+            diagnostics.report(Duration::ZERO);
+            assert!(diagnostics.last.get().unwrap().active);
+            let output = callback();
+            diagnostics.report(Duration::from_millis(999));
+            assert_eq!(diagnostics.last.get().unwrap().batches, 1);
+            diagnostics.report(Duration::from_secs(1));
+            assert_eq!(diagnostics.last.get().unwrap().batches, 2);
+            fault_callback();
+            assert_eq!(callback(), [0.0; 3]);
+            let activity = WIND.get().activity;
+            assert_eq!(activity.calls, 4);
+            assert_eq!(activity.batches, 2);
+            assert_eq!(activity.output, output);
         }
 
         #[test]

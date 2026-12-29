@@ -42,6 +42,46 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --locked
 
+  installer:
+    name: Installer (${{ matrix.shell }})
+    runs-on: windows-latest
+    permissions:
+        contents: read
+    strategy:
+        matrix:
+            shell: [powershell, pwsh]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install and update a temporary replay aircraft
+        shell: ${{ matrix.shell }}
+        run: |
+            $root = "$env:RUNNER_TEMP\Replay install"
+            $env:LOCALAPPDATA = "$root\Local"
+            $base = "$root\Community\flybywire-aircraft-a320-neo"
+            $plane = "$base\SimObjects\AirPlanes\FlyByWire_A320_NEO"
+            $replay = "$root\Community\testpilot-a32nx-replay"
+            $work = "$env:LOCALAPPDATA\Packages\Microsoft.FlightSimulator_8wekyb3d8bbwe\LocalState\packages\testpilot-a32nx-replay\work"
+            New-Item -ItemType Directory -Path "$plane\panel", "$root\scripts\dev-env", "$root\target\wasm32-wasip1\release" | Out-Null
+            Copy-Item -LiteralPath scripts\install.ps1 -Destination "$root\scripts"
+            Copy-Item -LiteralPath example -Destination $root -Recurse
+            '@echo test>target\wasm32-wasip1\release\testpilot-msfs.wasm' | Set-Content "$root\scripts\dev-env\run.cmd" -Encoding Ascii
+            '{"package_version":"0.14.0","minimum_game_version":"1.39.0.0"}' | Set-Content "$base\manifest.json"
+            '[FLTSIM.0]' | Set-Content "$plane\aircraft.cfg"
+            '[VCockpit01]' | Set-Content "$plane\panel\panel.cfg"
+
+            & "$root\scripts\install.ps1" $base
+            if (-not (Test-Path "$work\scenario.csv")) { throw "Missing example" }
+            $layout = Get-Content "$replay\layout.json" -Raw | ConvertFrom-Json
+            $manifest = Get-Content "$replay\manifest.json" -Raw | ConvertFrom-Json
+            if ($layout.content.Count -ne 3 -or $manifest.dependencies[0].package_version -ne '0.14.0') { throw "Invalid package metadata" }
+            'custom' | Set-Content "$work\scenario.csv"
+            & "$root\scripts\install.ps1" $base -SkipExampleFiles
+            if ((Get-Content "$work\scenario.csv") -ne 'custom') { throw "Overwrote scenario" }
+            if ((Get-Content "$plane\panel\panel.cfg" -Raw).Trim() -ne '[VCockpit01]') { throw "Modified base panel" }
+            $panel = "$replay\SimObjects\AirPlanes\TestPilot_A32NX_Replay\panel.replay"
+            if ((Get-Content "$panel\panel.cfg") -notcontains '[VCockpit02]') { throw "Wrong cockpit section" }
+            if ((Get-Content "$panel\testpilot.wasm") -ne 'test') { throw "Wrong WASM" }
+
   wasm:
     name: MSFS WASM build
     runs-on: ubuntu-latest
@@ -63,44 +103,15 @@ jobs:
             key: msfs-wasm-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'scripts/dev-env/run.sh', 'scripts/build-wasm.sh') }}
             restore-keys: |
                 msfs-wasm-${{ runner.os }}-
-      # - name: Run WASM Clippy
-      #   run: cargo clippy --locked --target wasm32-wasip1 --all-features -- -D warnings
+      - name: Run WASM Clippyqq
+        run: sh scripts/dev-env/run.sh cargo clippy --workspace --locked --release --target wasm32-wasip1 --all-features -- -D warnings
       - name: Build packaged WASM module
         run: sh scripts/dev-env/run.sh ./scripts/build-wasm.sh
+      - name: Test packaged gauge with simulated MSFS imports
+        run: sh scripts/dev-env/run.sh node --test crates/testpilot-msfs/tests/wasm.mjs
       - name: Upload WASM artifact
         uses: actions/upload-artifact@v7
         with:
             name: testpilot-msfs-wasm
             path: target/wasm32-wasip1/release/testpilot-msfs.wasm
-            if-no-files-found: error
-
-  hot_path_benchmark:
-    name: Criterion Benchmarks
-    runs-on: ubuntu-latest
-    permissions:
-        contents: read
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-      - name: Cache Rust build data
-        uses: Swatinem/rust-cache@v2
-        with:
-            shared-key: "criterion-cache"
-            cache-all-crates: "true"
-            cache-directories: |
-                ~/.cargo/registry/index/
-                ~/.cargo/registry/cache/
-                ~/.cargo/git/db/
-                target/
-      - name: Install Rust
-        run: |
-            curl https://sh.rustup.rs -sSf | sh -s -- -y --default-toolchain 1.93.0 --no-update-default-toolchain
-            . "$HOME/.cargo/env"
-      - name: Run benchmarks
-        run: cargo bench --locked -p testpilot --bench hot_path
-      - name: Upload benchmark outputs
-        uses: actions/upload-artifact@v7
-        with:
-            name: hot-path-benchmark-${{ github.sha }}
-            path: target/criterion
             if-no-files-found: error

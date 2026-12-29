@@ -4,148 +4,134 @@
 //! and bank in navigation/adirs.rs. a320_systems_wasm/src/lib.rs requests degrees
 //! and degree per second. MSFS 2020 documents these SimVars as settable.
 
-use std::ops::Deref;
+use crate::InitialisationError;
+use testpilot_core::Simulator;
 
-use testpilot_core::error::InitialisationError;
-use testpilot_core::simulator::SimulatorAdapter;
-
-use crate::configuration::read_simvar;
+use crate::configuration::{describe_deviation, read_simvar, within};
 
 /// Simulator pitch angle, with the opposite sign to aeronautical pitch.
-pub(super) const PITCH: &str = "A:PLANE PITCH DEGREES";
+pub const PITCH: &str = "A:PLANE PITCH DEGREES";
 /// Simulator pitch rate, with the opposite sign to nose-up rotation.
-pub(super) const PITCH_RATE: &str = "A:ROTATION VELOCITY BODY X";
+pub const PITCH_RATE: &str = "A:ROTATION VELOCITY BODY X";
 /// Simulator bank angle, with the opposite sign to right bank.
-pub(super) const BANK: &str = "A:PLANE BANK DEGREES";
+pub const BANK: &str = "A:PLANE BANK DEGREES";
 /// Simulator roll rate, with the opposite sign to right roll.
-pub(super) const ROLL_RATE: &str = "A:ROTATION VELOCITY BODY Z";
+pub const ROLL_RATE: &str = "A:ROTATION VELOCITY BODY Z";
 /// Inclusive repositioning tolerance in degrees.
-pub(super) const ANGLE_TOLERANCE: f64 = 0.5;
+pub const ANGLE_TOLERANCE: f64 = 0.5;
 /// Inclusive repositioning rate tolerance in degrees per second.
-pub(super) const RATE_TOLERANCE: f64 = 0.1;
+const RATE_TOLERANCE: f64 = 0.1;
 
-/// Pitch seed and observations using the A32NX pitch interfaces.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct A32nxPitch {
-    /// Shared orientation configured for pitch repositioning.
-    orientation: Orientation,
-}
-
-impl A32nxPitch {
-    /// Validates the requested pitch and captures angle and pitch rate.
-    pub(super) fn new(
-        simulator: &mut dyn SimulatorAdapter,
-        target: f64,
-    ) -> Result<Self, InitialisationError> {
-        if !target.is_finite() || !(-90.0..=90.0).contains(&target) {
+/// The fixed target limits belong to the aircraft and are checked once per run.
+pub fn validate(pitch: Option<f64>, roll: Option<f64>) -> Result<(), InitialisationError> {
+    for (field, target, limit) in [("pitch", pitch, 90.0), ("roll", roll, 180.0)] {
+        if let Some(degrees) = target
+            && !(-limit..=limit).contains(&degrees)
+        {
             return Err(InitialisationError::InvalidAttitudeTarget {
-                field: "pitch",
-                degrees: target,
-                minimum: -90.0,
-                maximum: 90.0,
+                field,
+                degrees,
+                minimum: -limit,
+                maximum: limit,
             });
         }
-        Orientation::new(
-            simulator,
-            [ANGLE_TOLERANCE, RATE_TOLERANCE],
-            [PITCH, PITCH_RATE],
+    }
+    Ok(())
+}
+
+/// Fresh attitude deviations in aeronautical signs. During natural flight the
+/// roll rate is not a readiness criterion and the pitch seed no longer applies.
+pub fn describe(
+    simulator: &mut dyn Simulator,
+    pitch: Option<f64>,
+    bank: Option<f64>,
+    natural_flight: bool,
+    output: &mut String,
+) {
+    for (angle, rate, target, field, rate_field) in [
+        (PITCH, PITCH_RATE, pitch, "pitch", "pitch_rate"),
+        (BANK, ROLL_RATE, bank, "roll", "roll_rate"),
+    ] {
+        let Some(target) = target else { continue };
+        describe_deviation(
+            output,
+            field,
             target,
-        )
-        .map(|orientation| Self { orientation })
-    }
-}
-
-impl Deref for A32nxPitch {
-    type Target = Orientation;
-
-    fn deref(&self) -> &Self::Target {
-        &self.orientation
-    }
-}
-
-/// Validated roll target and observations using the A32NX bank interfaces.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct A32nxRoll {
-    /// Shared orientation configured for roll repositioning.
-    orientation: Orientation,
-}
-
-impl A32nxRoll {
-    /// Validates the requested roll and captures bank and roll rate.
-    pub(super) fn new(
-        simulator: &mut dyn SimulatorAdapter,
-        target: f64,
-    ) -> Result<Self, InitialisationError> {
-        if !target.is_finite() || !(-180.0..=180.0).contains(&target) {
-            return Err(InitialisationError::InvalidAttitudeTarget {
-                field: "roll",
-                degrees: target,
-                minimum: -180.0,
-                maximum: 180.0,
-            });
+            read_angle(simulator, angle, target),
+            ANGLE_TOLERANCE,
+            "deg",
+        );
+        if angle == PITCH || !natural_flight {
+            describe_deviation(
+                output,
+                rate_field,
+                0.0,
+                read_rate(simulator, rate),
+                RATE_TOLERANCE,
+                "deg/s",
+            );
         }
-        Orientation::new(
-            simulator,
-            [ANGLE_TOLERANCE, RATE_TOLERANCE],
-            [BANK, ROLL_RATE],
-            target,
-        )
-        .map(|orientation| Self { orientation })
     }
 }
 
-impl Deref for A32nxRoll {
-    type Target = Orientation;
-
-    fn deref(&self) -> &Self::Target {
-        &self.orientation
-    }
+/// Rotation rates use the same inverted sign convention as the angles.
+fn read_rate(
+    simulator: &mut dyn Simulator,
+    variable: &'static str,
+) -> Result<f64, InitialisationError> {
+    read_simvar(simulator, variable, "degree per second").map(|value| -value)
 }
 
 /// One orientation target and its pre-write angle/rate observations.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct Orientation {
+#[derive(Debug)]
+pub struct Orientation {
     /// Requested angle in degrees, positive nose up or right wing down.
-    pub(super) target: f64,
+    pub target: f64,
     /// Angle in degrees; bank is unwrapped around the target.
-    pub(super) observed: f64,
+    pub observed: f64,
     /// Angular rate in degrees per second, using the same sign as the angle.
-    pub(super) rate: f64,
-    /// Inclusive angle and angular-rate tolerances, respectively.
-    tolerance: [f64; 2],
+    pub rate: f64,
     /// Angle and angular-rate simulator variables, respectively.
     simvars: [&'static str; 2],
 }
 
 impl Orientation {
+    /// The pitch seed is level for vertical-speed feedback.
+    pub fn pitch(simulator: &mut dyn Simulator, target: f64) -> Result<Self, InitialisationError> {
+        Self::new(simulator, [PITCH, PITCH_RATE], target)
+    }
+
+    /// Capture the bank angle and roll rate together before submission.
+    pub fn bank(simulator: &mut dyn Simulator, target: f64) -> Result<Self, InitialisationError> {
+        Self::new(simulator, [BANK, ROLL_RATE], target)
+    }
+
     /// Captures the configured angle and rate before any setup commands.
-    pub(super) fn new(
-        simulator: &mut dyn SimulatorAdapter,
-        tolerance: [f64; 2],
+    fn new(
+        simulator: &mut dyn Simulator,
         simvars: [&'static str; 2],
         target: f64,
     ) -> Result<Self, InitialisationError> {
         Ok(Self {
             target,
             observed: read_angle(simulator, simvars[0], target)?,
-            rate: -read_simvar(simulator, simvars[1], "degree per second")?,
-            tolerance,
+            rate: read_rate(simulator, simvars[1])?,
             simvars,
         })
     }
 
     /// Confirms the target and a small angular rate using cached readback.
-    pub(super) fn is_ready(&self) -> bool {
-        self.observed >= self.target - self.tolerance[0]
-            && self.observed <= self.target + self.tolerance[0]
-            && self.rate.abs() <= self.tolerance[1]
+    pub fn is_ready(&self) -> bool {
+        self.angle_ready() && self.rate.abs() <= RATE_TOLERANCE
+    }
+
+    /// Natural flight allows rotation while inside the commanded bank band.
+    pub fn angle_ready(&self) -> bool {
+        within(self.observed, self.target, ANGLE_TOLERANCE)
     }
 
     /// Applies the requested angle and clears rotation while systems are inhibited.
-    pub(super) fn submit(
-        &self,
-        simulator: &mut dyn SimulatorAdapter,
-    ) -> Result<(), InitialisationError> {
+    pub fn submit(&self, simulator: &mut dyn Simulator) -> Result<(), InitialisationError> {
         for (variable, value, unit) in [
             (self.simvars[0], -self.target, "degrees"),
             (self.simvars[1], 0.0, "degree per second"),
@@ -159,8 +145,8 @@ impl Orientation {
 }
 
 /// Reads an aeronautical angle; only bank wraps across the ±180-degree boundary.
-pub(super) fn read_angle(
-    simulator: &mut dyn SimulatorAdapter,
+fn read_angle(
+    simulator: &mut dyn Simulator,
     variable: &'static str,
     target: f64,
 ) -> Result<f64, InitialisationError> {
@@ -170,4 +156,71 @@ pub(super) fn read_angle(
     } else {
         observed
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::testing::*;
+    use std::time::Duration;
+
+    #[test]
+    fn orientation_accepts_inclusive_attitude_and_rate_limits() {
+        for (simvars, target) in [([PITCH, PITCH_RATE], 5.0), ([BANK, ROLL_RATE], -15.0)] {
+            for (angle_error, rate, ready) in [
+                (-0.5, -0.1, true),
+                (0.5, 0.1, true),
+                (-0.501, 0.0, false),
+                (0.501, 0.0, false),
+                (0.0, -0.101, false),
+                (0.0, 0.101, false),
+            ] {
+                let mut simulator = FakeSimulator::new(Duration::ZERO);
+                simulator.queue_reads(simvars[0], [-(target + angle_error)]);
+                simulator.queue_reads(simvars[1], [-rate]);
+                let orientation = Orientation::new(&mut simulator, simvars, target).unwrap();
+                assert_eq!(orientation.is_ready(), ready);
+                orientation.submit(&mut simulator).unwrap();
+                assert_eq!(
+                    write_operations(&simulator),
+                    [
+                        Operation::Write {
+                            variable: simvars[0].to_owned(),
+                            value: -target,
+                        },
+                        Operation::Write {
+                            variable: simvars[1].to_owned(),
+                            value: 0.0,
+                        },
+                    ]
+                );
+                assert_eq!(
+                    simulator.write_units,
+                    [
+                        (simvars[0].to_owned(), Some("degrees".to_owned())),
+                        (simvars[1].to_owned(), Some("degree per second".to_owned())),
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn configured_roll_accepts_equivalent_readback_across_the_180_degree_boundary() {
+        for (target, native_readback) in [
+            (180.0, 180.0),
+            (-180.0, -180.0),
+            (179.75, 180.0),
+            (-179.75, -180.0),
+        ] {
+            let mut simulator = flight_simulator();
+            simulator.set_reads("A:PLANE BANK DEGREES", [native_readback]);
+            assert!(
+                Orientation::bank(&mut simulator, target)
+                    .unwrap()
+                    .is_ready()
+            );
+        }
+    }
 }

@@ -12,6 +12,8 @@ use testpilot_core::{AdapterError, Simulator};
 pub struct MsfsSimulator {
     /// Reused for NUL-terminated calculator expressions and local names.
     buffer: String,
+    /// Monitor the independent atmosphere callback from the gauge thread.
+    wind: wind::Diagnostics,
 }
 
 impl Simulator for MsfsSimulator {
@@ -30,7 +32,9 @@ impl Simulator for MsfsSimulator {
     }
 
     fn simulation_time(&self) -> Result<Duration, AdapterError> {
-        decode_simulation_time(number(c"(E:SIMULATION TIME, seconds)"))
+        let now = decode_simulation_time(number(c"(E:SIMULATION TIME, seconds)"))?;
+        self.wind.report(now);
+        Ok(now)
     }
 
     fn write(

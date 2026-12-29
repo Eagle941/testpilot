@@ -21,6 +21,20 @@ variable = "K:AXIS_AILERONS_SET"
 source_range = [-25.0, 25.0]
 simulator_range = [-16383.0, 16384.0]
 
+# Wind components in m/s, positive towards north, east and down.
+# A negative wind_down value represents an updraft.
+[inject.2]
+name = "wind_north"
+variable = "WIND:X"
+
+[inject.3]
+name = "wind_east"
+variable = "WIND:Y"
+
+[inject.4]
+name = "wind_down"
+variable = "WIND:Z"
+
 [record.0]
 name = "pitch"
 variable = "A:PLANE PITCH DEGREES"

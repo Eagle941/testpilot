@@ -64,7 +64,7 @@ pub struct Playback {
 }
 
 impl Playback {
-    /// Open interpolation windows without issuing commands or creating telemetry.
+    /// Prime the time-zero row without publishing it or starting the replay clock.
     /// Accessing individual readers consumes the scenario, so a partially read
     /// stream cannot be handed back to playback.
     ///
@@ -77,16 +77,25 @@ impl Playback {
     /// # }
     /// ```
     pub fn new(scenario: ScenarioCsv) -> Result<Self, PlaybackError> {
-        let signals = scenario
-            .into_iter()
-            .map(Cursor::new)
-            .collect::<Result<Vec<_>, _>>()?;
+        let readers = scenario.into_iter();
+        let mut signals = Vec::with_capacity(readers.len());
+        let mut values = Vec::with_capacity(readers.len());
+        for reader in readers {
+            let cursor = Cursor::new(reader)?;
+            values.push(cursor.value(Duration::ZERO)?);
+            signals.push(cursor);
+        }
         Ok(Self {
             bindings: InputBindings::new(&signals),
-            values: vec![0.; signals.len()],
+            values,
             signals,
             previous: None,
         })
+    }
+
+    /// Current wind in m/s, initially the converted first sample of each configured axis.
+    pub fn wind(&self) -> Option<[f32; 3]> {
+        self.bindings.wind(&self.values)
     }
 
     /// Column names for the injection portion of telemetry.
@@ -108,6 +117,10 @@ impl Playback {
                     current: elapsed,
                 });
             }
+        } else if elapsed.is_zero() {
+            // Every series starts at zero. Its primed value is still due for replay.
+            self.previous = Some(elapsed);
+            return Ok(PlaybackStep::Frame(PlaybackFrame(self)));
         }
         // Reading a later row can fail after other streams have advanced.
         // Once consumed, their earlier timestamps cannot be evaluated again.
@@ -145,21 +158,28 @@ mod tests {
         )
         .unwrap();
         let mut playback = Playback::new(files.scenario).unwrap();
+        assert_eq!(playback.wind(), Some([0.0; 3]));
         let buffer = playback.values.as_ptr();
+        // Sidestick pitch and roll, then north, east and down wind in m/s.
         for (seconds, expected) in [
-            (0, [0.5, 0.5]),
-            (5, [16384., 0.5]),
-            (10, [0.5, 0.5]),
-            (15, [-16383., 0.5]),
-            (25, [0.5, 16384.]),
-            (30, [0.5, 0.5]),
-            (35, [0.5, -16383.]),
-            (40, [0.5, 0.5]),
+            (0, [0.5, 0.5, 0., 0., 0.]),
+            (5, [16384., 0.5, 2., 0., 0.]),
+            (10, [0.5, 0.5, 4., 0., 0.]),
+            (15, [-16383., 0.5, 4., 1., -0.5]),
+            (20, [0.5, 0.5, 4., 2., -1.]),
+            (25, [0.5, 16384., 2., 2., 0.]),
+            (30, [0.5, 0.5, 0., 2., 1.]),
+            (35, [0.5, -16383., 0., 1., 0.5]),
+            (40, [0.5, 0.5, 0., 0., 0.]),
         ] {
             let time = Duration::from_secs(seconds);
             let row = frame_at(&mut playback, time);
             assert_eq!(row.values(), expected);
             assert_eq!(row.values().as_ptr(), buffer);
+            assert_eq!(
+                playback.wind(),
+                Some([expected[2], expected[3], expected[4]])
+            );
             assert!(matches!(
                 playback.advance(time).unwrap(),
                 PlaybackStep::Unchanged
@@ -209,6 +229,7 @@ mod tests {
 
         let files = testpilot_config::open(&config).unwrap();
         let mut playback = Playback::new(files.scenario).unwrap();
+        assert_eq!(playback.wind(), None);
         let initial = (playback.signals.capacity(), playback.values.capacity());
         assert_eq!(frame_at(&mut playback, Duration::ZERO).values(), [0., 0.]);
         let jump = Duration::from_millis(19_999_500);

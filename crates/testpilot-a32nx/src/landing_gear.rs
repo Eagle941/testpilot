@@ -4,20 +4,17 @@
 //! ce46d9dbc7a90bd9afddc75d61c64316a6f78d0d: systems_wasm gear aspect,
 //! common landing_gear and shared/arinc429 implementations.
 
-use testpilot_core::config::LandingGear;
-use testpilot_core::error::InitialisationError;
-use testpilot_core::simulator::SimulatorAdapter;
+use crate::InitialisationError;
+use testpilot_config::LandingGear;
+use testpilot_core::Simulator;
 
-use crate::airspeed::CALIBRATED_AIRSPEED;
-use crate::configuration::{decode_discrete_word, read_native, read_simvar, validate_interface};
+use crate::configuration::{read_native, read_simvar};
 
 /// Simulator contact state; gear-up commands wait for an airborne observation.
-pub(super) const SIM_ON_GROUND: &str = "A:SIM ON GROUND";
+pub const SIM_ON_GROUND: &str = "A:SIM ON GROUND";
 
 /// Reads and validates the simulator's ground-contact state.
-pub(super) fn read_on_ground(
-    simulator: &mut dyn SimulatorAdapter,
-) -> Result<bool, InitialisationError> {
+pub fn read_on_ground(simulator: &mut dyn Simulator) -> Result<bool, InitialisationError> {
     match read_simvar(simulator, SIM_ON_GROUND, "bool")? {
         0.0 => Ok(false),
         1.0 => Ok(true),
@@ -30,10 +27,10 @@ pub(super) fn read_on_ground(
 }
 
 /// SDK Mach readback for the published A32NX gear operating limits.
-pub(super) const AIRSPEED_MACH: &str = "A:AIRSPEED MACH";
+pub const AIRSPEED_MACH: &str = "A:AIRSPEED MACH";
 
 /// Packed discrete word 1 from each computer, including gear and door locks.
-pub(super) const GEAR_VARIABLES: [&str; 2] = [
+pub const GEAR_VARIABLES: [&str; 2] = [
     "L:A32NX_LGCIU_1_DISCRETE_WORD_1",
     "L:A32NX_LGCIU_2_DISCRETE_WORD_1",
 ];
@@ -47,81 +44,146 @@ const GEARS_NOT_UPLOCKED: u32 = 0b111 << 10;
 /// Discrete bits 23-25: individual gears downlocked.
 const GEARS_DOWNLOCKED: u32 = 0b111 << 22;
 
-/// Validated absolute landing gear event, prepared before any setup writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct A32nxLandingGear {
-    /// Absolute event, withheld outside operating limits or for gear-up on the ground.
-    event: Option<&'static str>,
-    /// Ground inhibition is separate from the speed gate and physical lock readiness.
-    on_ground: bool,
+/// Ground contact blocks retraction readiness. Excess speed only withholds
+/// the command, so an already locked gear can still be confirmed.
+#[derive(Debug)]
+enum Permission {
+    /// Waiting for IAS and Mach within the operating envelope.
+    AwaitingSpeed,
+    /// Cannot accept gear-up on the ground.
+    Grounded,
+    /// The absolute event may be sent.
+    Allowed,
+}
+
+/// One configured gear selection and its latest operating constraints.
+#[derive(Debug)]
+pub struct A32nxLandingGear {
+    /// Requested position used for both the event and lock verification.
+    target: LandingGear,
+    /// Permission determined before any commands on the current frame.
+    permission: Permission,
 }
 
 impl A32nxLandingGear {
-    /// Validates both computer interfaces and prepares the absolute gear event without writes.
-    pub(super) fn prepare(
-        simulator: &mut dyn SimulatorAdapter,
+    /// Check both interfaces and the gear-extended speed limit once.
+    pub fn prepare(
+        simulator: &mut dyn Simulator,
         target: LandingGear,
-        airborne_checked: bool,
+        speed: Option<f64>,
     ) -> Result<Self, InitialisationError> {
+        const MAX_EXTENDED_KNOTS: f64 = 280.0;
         for variable in GEAR_VARIABLES {
-            validate_interface(simulator, variable)?;
+            read_native(simulator, variable)?;
         }
+        if target == LandingGear::Down
+            && let Some(target) = speed
+            && target > MAX_EXTENDED_KNOTS
+        {
+            return Err(InitialisationError::GearExtendedSpeedLimit {
+                target,
+                maximum: MAX_EXTENDED_KNOTS,
+            });
+        }
+        Ok(Self {
+            target,
+            permission: Permission::AwaitingSpeed,
+        })
+    }
+
+    /// Share the measured IAS with the speed controller. Pitch stabilisation may
+    /// already have checked that the aircraft is airborne this update.
+    pub fn observe(
+        &mut self,
+        simulator: &mut dyn Simulator,
+        airborne_checked: bool,
+    ) -> Result<f64, InitialisationError> {
         let on_ground =
-            target == LandingGear::Up && !airborne_checked && read_on_ground(simulator)?;
-        let airspeed = read_simvar(simulator, CALIBRATED_AIRSPEED, "knots")?;
+            self.target == LandingGear::Up && !airborne_checked && read_on_ground(simulator)?;
+        let observed = crate::airspeed::read_calibrated(simulator)?;
         let mach = read_simvar(simulator, AIRSPEED_MACH, "mach")?;
-        for (variable, value) in [(CALIBRATED_AIRSPEED, airspeed), (AIRSPEED_MACH, mach)] {
-            if value < 0.0 {
-                return Err(InitialisationError::InvalidReadback {
-                    variable,
-                    value,
-                    reason: "gear operating speed must be non-negative",
-                });
-            }
+        self.permission = self.permission_for(on_ground, observed, mach)?;
+        Ok(observed)
+    }
+
+    /// Select the absolute gear event using observed knots and Mach.
+    fn permission_for(
+        &self,
+        on_ground: bool,
+        airspeed: f64,
+        mach: f64,
+    ) -> Result<Permission, InitialisationError> {
+        if mach < 0.0 {
+            return Err(InitialisationError::InvalidReadback {
+                variable: AIRSPEED_MACH,
+                value: mach,
+                reason: "gear operating speed must be non-negative",
+            });
         }
         // Published A32NX VLO: retraction 220 kt/M0.54, extension 250 kt/M0.60.
-        let (maximum_airspeed, maximum_mach) = match target {
+        let (maximum_airspeed, maximum_mach) = match self.target {
             LandingGear::Up => (220.0, 0.54),
             LandingGear::Down => (250.0, 0.60),
         };
-        let event = (!on_ground && airspeed <= maximum_airspeed && mach <= maximum_mach)
-            .then_some(gear_event(target));
-        Ok(Self { event, on_ground })
+        Ok(if on_ground {
+            Permission::Grounded
+        } else if (0.0..=maximum_airspeed).contains(&airspeed) && mach <= maximum_mach {
+            Permission::Allowed
+        } else {
+            Permission::AwaitingSpeed
+        })
     }
 
     /// Submits the prepared absolute landing gear event.
-    pub(super) fn submit(
-        &self,
-        simulator: &mut dyn SimulatorAdapter,
-    ) -> Result<(), InitialisationError> {
-        if let Some(event) = self.event {
+    pub fn submit(&self, simulator: &mut dyn Simulator) -> Result<(), InitialisationError> {
+        if matches!(self.permission, Permission::Allowed) {
             simulator
-                .write(event, 0.0, None)
+                .write(gear_event(self.target), 0.0, None)
                 .map_err(InitialisationError::Submit)?;
         }
         Ok(())
     }
 
-    /// Reads and validates both computer words independently of the requested selection.
-    pub(super) fn readback(
-        &self,
-        simulator: &mut dyn SimulatorAdapter,
-    ) -> Result<[Option<u32>; 2], InitialisationError> {
-        let mut lgciu_words = [None; 2];
-        for (raw_word, variable) in lgciu_words.iter_mut().zip(GEAR_VARIABLES) {
-            *raw_word = decode_discrete_word(variable, read_native(simulator, variable)?)?;
+    /// Read both computers, even when one confirms the full set of locks.
+    /// Never combine partial locks reported by separate computers.
+    pub fn is_ready(&self, simulator: &mut dyn Simulator) -> Result<bool, InitialisationError> {
+        let mut ready = false;
+        for variable in GEAR_VARIABLES {
+            let word = decode_discrete_word(variable, read_native(simulator, variable)?)?;
+            ready |= word.is_some_and(|word| locks_ready(word, self.target));
         }
-        Ok(lgciu_words)
+        Ok(!matches!(self.permission, Permission::Grounded) && ready)
     }
+}
 
-    /// Accepts the requested locks and closed doors confirmed by one valid computer.
-    pub(super) fn is_ready(&self, actual: [Option<u32>; 2], target: LandingGear) -> bool {
-        !self.on_ground
-            && actual
-                .into_iter()
-                .flatten()
-                .any(|word| locks_ready(word, target))
+/// Decodes an A32NX discrete ARINC word, accepting only Normal Operation status.
+fn decode_discrete_word(
+    variable: &'static str,
+    value: f64,
+) -> Result<Option<u32>, InitialisationError> {
+    if !value.is_finite()
+        || !(0.0..=0x3_ffff_ffff_u64 as f64).contains(&value)
+        || value.fract() != 0.0
+    {
+        return Err(InitialisationError::InvalidReadback {
+            variable,
+            value,
+            reason: "packed ARINC word must have a 32-bit payload and two-bit status",
+        });
     }
+    let packed = value as u64;
+    let payload = f64::from(f32::from_bits(packed as u32));
+    if !payload.is_finite()
+        || !(0.0..=f64::from(u32::MAX)).contains(&payload)
+        || payload.fract() != 0.0
+    {
+        return Err(InitialisationError::InvalidReadback {
+            variable,
+            value,
+            reason: "discrete ARINC payload must encode a non-negative integer as f32",
+        });
+    }
+    Ok((packed >> 32 == 3).then_some(payload as u32))
 }
 
 /// Selects the absolute gear event rather than toggling an existing demand.
@@ -147,11 +209,8 @@ fn locks_ready(word: u32, target: LandingGear) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Packs a known discrete payload using the aircraft's f32 numeric representation.
-    fn packed(word: u32, status: u64) -> f64 {
-        (u64::from((word as f32).to_bits()) | (status << 32)) as f64
-    }
+    use crate::airspeed::CALIBRATED_AIRSPEED;
+    use crate::testing::*;
 
     #[test]
     fn absolute_events_cover_both_gear_selections() {
@@ -208,6 +267,72 @@ mod tests {
         for bit in 16..19 {
             assert!(!locks_ready(down | (1 << bit), LandingGear::Down));
             assert!(!locks_ready(1 << bit, LandingGear::Up));
+        }
+    }
+
+    #[test]
+    fn gear_commands_require_both_ias_and_mach_within_the_operating_limits() {
+        for (gear, event, maximum_ias, maximum_mach) in [
+            (LandingGear::Up, "K:GEAR_UP", 220.0, 0.54),
+            (LandingGear::Down, "K:GEAR_DOWN", 250.0, 0.60),
+        ] {
+            for (ias, mach, allowed) in [
+                (-31.31658172607422, 0.05, false),
+                (0.0, 0.0, true),
+                (maximum_ias, maximum_mach, true),
+                (maximum_ias + 0.001, maximum_mach, false),
+                (maximum_ias, maximum_mach + 0.001, false),
+            ] {
+                let mut simulator = lever_simulator();
+                simulator.set_reads(CALIBRATED_AIRSPEED, [ias]);
+                simulator.set_reads(AIRSPEED_MACH, [mach]);
+                let mut command = A32nxLandingGear::prepare(&mut simulator, gear, None).unwrap();
+                command.observe(&mut simulator, false).unwrap();
+                command.submit(&mut simulator).unwrap();
+                assert_eq!(
+                    simulator.writes_to(event),
+                    allowed,
+                    "{gear:?}: {ias} kt/M{mach}"
+                );
+                assert!(!simulator.writes_to(CALIBRATED_AIRSPEED));
+            }
+        }
+    }
+
+    #[test]
+    fn gear_accepts_one_valid_complete_computer_without_combining_partial_locks() {
+        for (first, second, down_ready, up_ready) in [
+            (packed(DOWN, 0), packed(DOWN, 3), true, false),
+            (packed(DOWN, 3), packed(DOWN, 1), true, false),
+            (packed(DOWN, 2), packed(DOWN, 0), false, false),
+            (
+                packed(DOWN & !(1 << 22), 3),
+                packed(DOWN & !(1 << 23), 3),
+                false,
+                false,
+            ),
+            (packed(0, 3), packed(0, 3), false, true),
+            (packed(0, 0), packed(0, 3), false, true),
+            (packed(0, 2), packed(0, 0), false, false),
+            (packed(1 << 10, 3), packed(1 << 11, 3), false, false),
+        ] {
+            let mut simulator = lever_simulator();
+            simulator.set_reads(GEAR_VARIABLES[0], [first; 2]);
+            simulator.set_reads(GEAR_VARIABLES[1], [second; 2]);
+            for (target, ready) in [(LandingGear::Down, down_ready), (LandingGear::Up, up_ready)] {
+                let gear = A32nxLandingGear {
+                    target,
+                    permission: Permission::Allowed,
+                };
+                assert_eq!(gear.is_ready(&mut simulator).unwrap(), ready);
+            }
+            assert_eq!(simulator.operations.len(), 4);
+            assert!(
+                simulator
+                    .operations
+                    .iter()
+                    .all(|operation| matches!(operation, Operation::Read { unit: None, .. }))
+            );
         }
     }
 }

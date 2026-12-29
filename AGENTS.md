@@ -150,6 +150,7 @@ new abstractions.
 - Do not move functionality into a shared crate merely to make it accessible
   from multiple components. Shared functionality must have a coherent
   architectural responsibility.
+- Do not edit markdown files.
 
 ## Architecture and execution
 
@@ -182,6 +183,9 @@ new abstractions.
   through initialisation before playback. Supported aircraft must satisfy all
   configured readiness checks before the deadline; unsupported aircraft skip
   setup. Only configured initialisation groups may be commanded and read back.
+- Hold the first configured wind vector throughout initialisation. Start the
+  replay clock, other scenario inputs and telemetry sampling together at
+  playback time zero. Clear wind when the run ends or fails.
 - Attempt all applicable cleanup operations independently. Retain ownership
   information for temporary aircraft controls whose release failed and keep
   failed releases retryable. Do not accept another replay while outstanding

@@ -23,8 +23,8 @@ pub trait Simulator {
     /// backend, without publishing it or performing simulator I/O.
     fn validate_wind(&self, wind: [f32; 3]) -> Result<(), AdapterError>;
 
-    /// Writes north, east and down wind components in m/s. A zero vector
-    /// must always clear the command, even if the atmosphere callback failed.
+    /// Hold north, east and down wind components in m/s until the next write.
+    /// A zero vector must always clear the command, even if the atmosphere callback failed.
     fn write_wind(&mut self, wind: [f32; 3]) -> Result<(), AdapterError>;
 }
 

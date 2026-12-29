@@ -47,10 +47,10 @@ struct ScenarioSummary {
 }
 
 fn validate(body: &str) -> Result<ScenarioSummary, ScenarioError> {
-    validate_scenario(format!("{HEADER}{body}").as_bytes())
+    validate_scenario(CONFIG, format!("{HEADER}{body}").as_bytes())
 }
 
-fn input_files(bytes: &[u8]) -> std::path::PathBuf {
+fn input_files(config: &str, bytes: &[u8]) -> std::path::PathBuf {
     use std::fs;
     let directory = std::env::temp_dir().join(format!(
         "testpilot-csv-{}-{:?}",
@@ -58,13 +58,13 @@ fn input_files(bytes: &[u8]) -> std::path::PathBuf {
         std::thread::current().id()
     ));
     fs::create_dir_all(&directory).unwrap();
-    fs::write(directory.join("config.toml"), CONFIG).unwrap();
+    fs::write(directory.join("config.toml"), config).unwrap();
     fs::write(directory.join("scenario.csv"), bytes).unwrap();
     directory
 }
 
-fn validate_scenario(bytes: &[u8]) -> Result<ScenarioSummary, ScenarioError> {
-    let directory = input_files(bytes);
+fn validate_scenario(config: &str, bytes: &[u8]) -> Result<ScenarioSummary, ScenarioError> {
+    let directory = input_files(config, bytes);
     let result = (|| -> Result<_, InputError> {
         let files = open(directory.join("config.toml"))?;
         let mut signals = Vec::new();
@@ -95,14 +95,20 @@ fn validate_scenario(bytes: &[u8]) -> Result<ScenarioSummary, ScenarioError> {
 
 #[test]
 fn validates_default_unequal_length_scenario() {
-    let summary = validate_scenario(include_bytes!("../../../example/scenario.csv").as_slice())
-        .unwrap_or_else(|error| panic!("default scenario rejected: {error}"));
+    let summary = validate_scenario(
+        include_str!("../../../example/replayer_config.toml"),
+        include_bytes!("../../../example/scenario.csv"),
+    )
+    .unwrap_or_else(|error| panic!("default scenario rejected: {error}"));
 
     assert_eq!(summary.duration, time(40.0));
+    assert_eq!(summary.signals.len(), 5);
     assert_eq!(summary.signals[0].sample_count, 4);
     assert_eq!(summary.signals[0].final_time, time(20.0));
-    assert_eq!(summary.signals[1].sample_count, 5);
-    assert_eq!(summary.signals[1].final_time, time(40.0));
+    for signal in &summary.signals[1..] {
+        assert_eq!(signal.sample_count, 5);
+        assert_eq!(signal.final_time, time(40.0));
+    }
 }
 
 #[test]
@@ -123,20 +129,20 @@ fn validates_irregular_independent_series() {
 #[test]
 fn rejects_missing_duplicate_and_non_adjacent_headers() {
     let missing = "sidestick_pitch_position.time,other,sidestick_roll_position.time,sidestick_roll_position.value\n0,0,0,0\n";
-    match validate_scenario(missing.as_bytes()) {
+    match validate_scenario(CONFIG, missing.as_bytes()) {
         Err(ScenarioError::MissingColumn { column, .. })
             if column == "sidestick_pitch_position.value" => {}
         unexpected => panic!("expected missing-column validation error, got: {unexpected:?}"),
     }
 
     let duplicate = "sidestick_pitch_position.time,sidestick_pitch_position.value,sidestick_pitch_position.value,sidestick_roll_position.time,sidestick_roll_position.value\n0,0,0,0,0\n";
-    match validate_scenario(duplicate.as_bytes()) {
+    match validate_scenario(CONFIG, duplicate.as_bytes()) {
         Err(ScenarioError::DuplicateHeader { .. }) => {}
         unexpected => panic!("expected duplicate-header validation error, got: {unexpected:?}"),
     }
 
     let non_adjacent = "sidestick_pitch_position.time,other,sidestick_pitch_position.value,sidestick_roll_position.time,sidestick_roll_position.value\n0,0,0,0,0\n";
-    match validate_scenario(non_adjacent.as_bytes()) {
+    match validate_scenario(CONFIG, non_adjacent.as_bytes()) {
         Err(ScenarioError::NonAdjacentColumns { .. }) => {}
         unexpected => panic!("expected non-adjacent-column validation error, got: {unexpected:?}"),
     }
@@ -233,6 +239,31 @@ fn rejects_invalid_and_out_of_range_values() {
 }
 
 #[test]
+fn inputs_without_ranges_accept_finite_values_and_reject_invalid_later_samples() {
+    let config = r#"format_version = 1
+input_file = "scenario.csv"
+[inject.0]
+name = "x"
+variable = "L:CONTROL"
+"#;
+    let csv = format!("x.time,x.value\n0,{}\n1,{}\n", f32::MIN, f32::MAX);
+    let summary = validate_scenario(config, csv.as_bytes()).unwrap();
+    assert_eq!(summary.signals[0].sample_count, 2);
+    for invalid in ["NaN", "inf", "-inf", "1e39"] {
+        let invalid_csv = format!("{csv}2,{invalid}\n");
+        assert!(matches!(
+            validate_scenario(config, invalid_csv.as_bytes()),
+            Err(ScenarioError::NonFiniteValue { line: Some(4), .. })
+        ));
+    }
+    let malformed = format!("{csv}2,invalid\n");
+    assert!(matches!(
+        validate_scenario(config, malformed.as_bytes()),
+        Err(ScenarioError::ParseNumber { line: Some(4), .. })
+    ));
+}
+
+#[test]
 fn samples_are_compared_at_f32_precision_before_playback() {
     assert!(validate("0,100.000001,0,-200.000001\n").is_ok());
     assert!(matches!(
@@ -250,6 +281,7 @@ fn samples_are_compared_at_f32_precision_before_playback() {
 #[test]
 fn each_signal_uses_its_own_inclusive_source_range_in_any_column_order() {
     let directory = input_files(
+        CONFIG,
         b"sidestick_roll_position.time,sidestick_roll_position.value,sidestick_pitch_position.time,sidestick_pitch_position.value\n\
           0,-200,0,-100\n\
           1,200,1,100\n\
@@ -303,7 +335,7 @@ fn reports_csv_structure_errors() {
 fn streams_long_inputs_without_collecting_samples() {
     use std::io::{BufWriter, Write};
 
-    let directory = input_files(&[]);
+    let directory = input_files(CONFIG, &[]);
     let mut csv = BufWriter::new(std::fs::File::create(directory.join("scenario.csv")).unwrap());
     write!(csv, "{HEADER}").unwrap();
     for index in 0..20_000 {
@@ -336,7 +368,7 @@ fn trims_fields_without_changing_the_meaning_of_empty_pairs() {
 #[test]
 fn a_reader_reports_its_own_sparse_tail_without_advancing_other_signals() {
     let csv = format!("{HEADER}0,5,0,0\n,,1,1\n,,2,2\n3,5,3,3\n");
-    let directory = input_files(csv.as_bytes());
+    let directory = input_files(CONFIG, csv.as_bytes());
     let mut streams = open(directory.join("config.toml"))
         .unwrap()
         .scenario
@@ -366,7 +398,7 @@ fn a_reader_reports_its_own_sparse_tail_without_advancing_other_signals() {
 fn a_tail_scan_ignores_other_signals_and_rejects_either_half_of_a_pair() {
     for partial in ["2,", ",2"] {
         let csv = format!("{HEADER}0,0,0,0\n,,1,invalid\n{partial},2,2\n");
-        let directory = input_files(csv.as_bytes());
+        let directory = input_files(CONFIG, csv.as_bytes());
         let mut streams = open(directory.join("config.toml"))
             .unwrap()
             .scenario

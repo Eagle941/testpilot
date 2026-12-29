@@ -324,32 +324,15 @@ fn validate_signal(
     Ok(())
 }
 
-/// Configuration for one continuous scenario input.
-/// The configuration supplies the destination's operating range.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Validated configuration for one continuous scenario input.
+#[derive(Debug, Clone, PartialEq)]
 pub struct InjectionConfig {
     /// Logical input signal name from the configuration.
     pub name: String,
     /// Prefixed simulator destination, such as `K:AXIS_ELEVATOR_SET`.
     pub variable: String,
-    /// Inclusive, strictly increasing source range with a finite width.
-    #[serde(deserialize_with = "deserialize_range")]
-    pub source_range: [f32; 2],
-    /// Finite, strictly increasing endpoints in simulator units.
-    #[serde(deserialize_with = "deserialize_range")]
-    pub simulator_range: [f32; 2],
-}
-
-/// TOML can leave extra elements unread when deserializing directly into an array.
-fn deserialize_range<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<[f32; 2], D::Error> {
-    let endpoints = Vec::<f32>::deserialize(deserializer)?;
-    let len = endpoints.len();
-    endpoints
-        .try_into()
-        .map_err(|_| serde::de::Error::invalid_length(len, &"exactly two range endpoints"))
+    /// Omitted when CSV values are already in simulator units.
+    pub ranges: Option<InjectionRanges>,
 }
 
 impl InjectionConfig {
@@ -357,9 +340,52 @@ impl InjectionConfig {
     pub fn wind_axis(&self) -> Option<usize> {
         WIND_AXES.iter().position(|&name| name == self.variable)
     }
+}
 
-    /// Validates a deserialized injection config before accepting it.
-    fn validate(self, index: usize, signals: &mut HashSet<String>) -> Result<Self, ConfigError> {
+/// Paired endpoints for validating and scaling an input.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InjectionRanges {
+    /// Inclusive, strictly increasing source range with a finite width.
+    pub source: [f32; 2],
+    /// Finite, strictly increasing endpoints in simulator units.
+    pub simulator: [f32; 2],
+}
+
+/// Flat TOML fields before checking that both ranges are supplied together.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawInjection {
+    /// Logical input signal name.
+    name: String,
+    /// Simulator destination identifier.
+    variable: String,
+    /// Optional limits in CSV units.
+    #[serde(default, deserialize_with = "deserialize_range")]
+    source_range: Option<[f32; 2]>,
+    /// Corresponding limits in simulator units.
+    #[serde(default, deserialize_with = "deserialize_range")]
+    simulator_range: Option<[f32; 2]>,
+}
+
+/// TOML can leave extra elements unread when deserializing directly into an array.
+fn deserialize_range<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<[f32; 2]>, D::Error> {
+    let endpoints = Vec::<f32>::deserialize(deserializer)?;
+    let len = endpoints.len();
+    endpoints
+        .try_into()
+        .map(Some)
+        .map_err(|_| serde::de::Error::invalid_length(len, &"exactly two range endpoints"))
+}
+
+impl RawInjection {
+    /// Validate the file fields once before building the runtime definition.
+    fn validate(
+        self,
+        index: usize,
+        signals: &mut HashSet<String>,
+    ) -> Result<InjectionConfig, ConfigError> {
         if self.name.is_empty() {
             return Err(ConfigError::EmptyInjectionName { index });
         }
@@ -371,8 +397,39 @@ impl InjectionConfig {
             });
         }
 
-        Self::validate_increasing_range(index, "source_range", self.source_range)?;
-        let [low, high] = self.source_range;
+        let ranges = match (self.source_range, self.simulator_range) {
+            (None, None) => None,
+            (Some(source), Some(simulator)) => {
+                Some(InjectionRanges::new(index, source, simulator)?)
+            }
+            (Some(_), None) => {
+                return Err(ConfigError::InvalidInjectionRange {
+                    index,
+                    field: "simulator_range",
+                    reason: "required when source_range is supplied",
+                });
+            }
+            (None, Some(_)) => {
+                return Err(ConfigError::InvalidInjectionRange {
+                    index,
+                    field: "source_range",
+                    reason: "required when simulator_range is supplied",
+                });
+            }
+        };
+        Ok(InjectionConfig {
+            name: self.name,
+            variable: self.variable,
+            ranges,
+        })
+    }
+}
+
+impl InjectionRanges {
+    /// Only the source width is used as a divisor during scaling.
+    fn new(index: usize, source: [f32; 2], simulator: [f32; 2]) -> Result<Self, ConfigError> {
+        Self::validate_increasing_range(index, "source_range", source)?;
+        let [low, high] = source;
         if !(high - low).is_finite() {
             return Err(ConfigError::InvalidInjectionRange {
                 index,
@@ -380,9 +437,9 @@ impl InjectionConfig {
                 reason: "range width must be finite",
             });
         }
-        Self::validate_increasing_range(index, "simulator_range", self.simulator_range)?;
+        Self::validate_increasing_range(index, "simulator_range", simulator)?;
 
-        Ok(self)
+        Ok(Self { source, simulator })
     }
 
     /// Validates that a configured range has finite, strictly increasing endpoints.
@@ -517,7 +574,7 @@ struct RawReplayConfig {
     input_file: String,
     #[serde(default)]
     /// Raw injection map section.
-    inject: BTreeMap<String, InjectionConfig>,
+    inject: BTreeMap<String, RawInjection>,
     #[serde(default)]
     /// Raw recording map section.
     record: BTreeMap<String, RawRecording>,
@@ -941,7 +998,16 @@ unit = "position"
     fn parses_default_configuration_file() {
         match Config::parse(include_str!("../../../example/replayer_config.toml")) {
             Ok(config) => {
-                assert_eq!(config.inject.len(), 2);
+                assert_eq!(config.inject.len(), 5);
+                assert!(
+                    config.inject[..2]
+                        .iter()
+                        .all(|input| input.ranges.is_some())
+                );
+                for (input, axis) in config.inject[2..].iter().zip(WIND_AXES) {
+                    assert_eq!(input.variable, axis);
+                    assert_eq!(input.ranges, None);
+                }
                 assert_eq!(config.record.len(), 4);
             }
             Err(error) => panic!("default configuration should parse: {error}"),
@@ -1307,6 +1373,30 @@ unit = "position"
     }
 
     #[test]
+    fn injection_ranges_must_be_supplied_together() {
+        for (provided, missing) in [
+            ("source_range", "simulator_range"),
+            ("simulator_range", "source_range"),
+        ] {
+            let config = format!(
+                r#"format_version = 1
+input_file = "scenario.csv"
+[inject.0]
+name = "north"
+variable = "WIND:X"
+[inject.1]
+name = "east"
+variable = "WIND:Y"
+{provided} = [-5, 5]"#
+            );
+            assert!(matches!(
+                Config::parse(&config),
+                Err(ConfigError::InvalidInjectionRange { index: 1, field, .. }) if field == missing
+            ));
+        }
+    }
+
+    #[test]
     fn injection_ranges_require_exactly_two_numbers() {
         for valid in ["[-100.0, 100.0]", "[-1.0, 1.0]"] {
             for invalid in [
@@ -1371,7 +1461,7 @@ unit = "position"
 
         let target = VALID_CONFIG.replacen("[-1.0, 1.0]", wide, 1);
         let config = Config::parse(&target).unwrap();
-        assert_eq!(config.inject[0].simulator_range, [-2e38, 2e38]);
+        assert_eq!(config.inject[0].ranges.unwrap().simulator, [-2e38, 2e38]);
     }
 
     #[test]
@@ -1385,7 +1475,13 @@ unit = "position"
                     1,
                 );
             let config = Config::parse(&text).unwrap();
-            assert_eq!(config.inject[0].simulator_range, [-20000.0, 20000.0]);
+            assert_eq!(
+                config.inject[0].ranges,
+                Some(InjectionRanges {
+                    source: [-100.0, 100.0],
+                    simulator: [-20000.0, 20000.0],
+                })
+            );
         }
     }
 

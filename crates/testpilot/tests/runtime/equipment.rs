@@ -84,7 +84,7 @@ fn trim_failures_and_timeout_stop_without_telemetry() {
             runtime.pre_update().unwrap();
         }
         let timeout = failure.is_none();
-        simulator.borrow_mut().failure = failure;
+        simulator.borrow_mut().failures.extend(failure);
         simulator.borrow_mut().time = duration(if timeout { 160.0 } else { 101.0 });
         simulator.borrow_mut().clear_operations();
         let error = runtime.pre_update().unwrap_err();
@@ -159,6 +159,37 @@ fn unsupported_aircraft_skip_trim() {
 }
 
 #[test]
+fn invalid_readiness_aborts_detection_without_starting_replay() {
+    for fail in [false, true] {
+        let (fixture, mut runtime, simulator) = lever_runtime("flaps = 1");
+        observations(&simulator, AIRCRAFT_READY, [f64::NAN, 1.0]);
+        if fail {
+            simulator
+                .borrow_mut()
+                .failures
+                .push(Failure::Read(AIRCRAFT_READY.to_owned()));
+        }
+        simulator.borrow_mut().clear_operations();
+        let error = runtime.pre_update().unwrap_err();
+        match error.downcast_ref::<AdapterError>().unwrap() {
+            AdapterError::ReadFailed { variable } if fail => assert_eq!(variable, AIRCRAFT_READY),
+            AdapterError::NonFiniteRead { variable, .. } if !fail => {
+                assert_eq!(variable, AIRCRAFT_READY)
+            }
+            other => panic!("unexpected detection error: {other}"),
+        }
+        assert_eq!(
+            write_operations(&simulator.borrow()),
+            [Operation::Write {
+                variable: ARMED_VARIABLE.to_owned(),
+                value: 0.0
+            }]
+        );
+        assert_no_telemetry(&fixture);
+    }
+}
+
+#[test]
 fn unsupported_or_unidentified_aircraft_enter_running_through_initialising() {
     for model in [Some("C172"), Some("A20N"), Some(""), None] {
         let fixture = initialisation_fixture();
@@ -175,7 +206,10 @@ fn unsupported_or_unidentified_aircraft_enter_running_through_initialising() {
         assert_no_replay_writes(&simulator.borrow());
         assert_no_telemetry(&fixture);
         simulator.borrow_mut().time = duration(100.25);
-        simulator.borrow_mut().failure = Some(Failure::Read(ARMED_VARIABLE.to_owned()));
+        simulator
+            .borrow_mut()
+            .failures
+            .push(Failure::Read(ARMED_VARIABLE.to_owned()));
         runtime.pre_update().unwrap();
         assert_no_replay_writes(&simulator.borrow());
         assert_eq!(fixture.telemetry_contents().lines().count(), 1);
@@ -484,14 +518,14 @@ fn lever_failures_clean_up_and_allow_a_subsequent_run() {
     ] {
         let (fixture, mut runtime, simulator) = lever_runtime("flaps = 2\nlanding_gear = 'down'");
         runtime.pre_update().unwrap();
-        simulator.borrow_mut().failure = Some(failure);
+        simulator.borrow_mut().failures.push(failure);
         let error = runtime.pre_update().unwrap_err();
         assert!(error.downcast_ref::<InitialisationError>().is_some());
         assert_no_telemetry(&fixture);
         assert!(
             matches!(simulator.borrow().operations.last(), Some(Operation::Write { variable, value: 0.0 }) if variable == ARMED_VARIABLE)
         );
-        simulator.borrow_mut().failure = None;
+        simulator.borrow_mut().failures.clear();
         runtime.pre_update().unwrap(); // Arming is reset internally; a new edge starts another run.
         runtime.pre_update().unwrap();
         assert_eq!(fixture.telemetry_contents().lines().count(), 1);

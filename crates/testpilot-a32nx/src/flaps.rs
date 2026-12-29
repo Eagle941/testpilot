@@ -4,54 +4,43 @@
 //! ce46d9dbc7a90bd9afddc75d61c64316a6f78d0d: systems_wasm flaps aspect and
 //! common hydraulic/flap_slat implementation.
 
-use testpilot_core::error::InitialisationError;
-use testpilot_core::simulator::SimulatorAdapter;
+use crate::InitialisationError;
+use testpilot_core::Simulator;
 
-use crate::configuration::{read_native, validate_interface};
+use crate::configuration::read_native;
 
 /// Native motion flags published from the flap/slat assembly's speed.
-pub(super) const MOVEMENT_VARIABLES: [&str; 2] =
-    ["L:A32NX_IS_FLAPS_MOVING", "L:A32NX_IS_SLATS_MOVING"];
+pub const MOVEMENT_VARIABLES: [&str; 2] = ["L:A32NX_IS_FLAPS_MOVING", "L:A32NX_IS_SLATS_MOVING"];
 
 /// Validated absolute flap event, prepared before any setup writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct A32nxFlaps {
+#[derive(Debug)]
+pub struct A32nxFlaps {
     /// Absolute event for the configured flap lever detent.
     event: &'static str,
 }
 
 impl A32nxFlaps {
     /// Validates the lever demand and both motion interfaces without writing commands.
-    pub(super) fn prepare(
-        simulator: &mut dyn SimulatorAdapter,
-        detent: u8,
-    ) -> Result<Self, InitialisationError> {
+    pub fn prepare(simulator: &mut dyn Simulator, detent: u8) -> Result<Self, InitialisationError> {
         let event = flap_event(detent)?;
         for variable in MOVEMENT_VARIABLES {
-            validate_interface(simulator, variable)?;
+            read_native(simulator, variable)?;
         }
         Ok(Self { event })
     }
 
     /// Submits the prepared absolute flap lever demand.
-    pub(super) fn submit(
-        &self,
-        simulator: &mut dyn SimulatorAdapter,
-    ) -> Result<(), InitialisationError> {
+    pub fn submit(&self, simulator: &mut dyn Simulator) -> Result<(), InitialisationError> {
         simulator
             .write(self.event, 0.0, None)
             .map_err(InitialisationError::Submit)
     }
 
-    /// Reads actual flap and slat motion flags, in that order.
-    pub(super) fn readback(
-        &self,
-        simulator: &mut dyn SimulatorAdapter,
-    ) -> Result<(bool, bool), InitialisationError> {
-        Ok((
-            read_moving(simulator, MOVEMENT_VARIABLES[0])?,
-            read_moving(simulator, MOVEMENT_VARIABLES[1])?,
-        ))
+    /// Check both flags even if the first surface is still moving.
+    pub fn is_ready(&self, simulator: &mut dyn Simulator) -> Result<bool, InitialisationError> {
+        let flaps = read_moving(simulator, MOVEMENT_VARIABLES[0])?;
+        let slats = read_moving(simulator, MOVEMENT_VARIABLES[1])?;
+        Ok(!flaps && !slats)
     }
 }
 
@@ -69,7 +58,7 @@ fn flap_event(detent: u8) -> Result<&'static str, InitialisationError> {
 
 /// Reads an exact boolean motion flag without assuming nonzero means true.
 fn read_moving(
-    simulator: &mut dyn SimulatorAdapter,
+    simulator: &mut dyn Simulator,
     variable: &'static str,
 ) -> Result<bool, InitialisationError> {
     let value = read_native(simulator, variable)?;

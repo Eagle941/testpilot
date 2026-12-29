@@ -12,9 +12,6 @@ function Write-PackageJson($Path, $Data) {
     [IO.File]::WriteAllText($Path, ($Data | ConvertTo-Json -Depth 4))
 }
 
-if (Get-Process FlightSimulator -ErrorAction SilentlyContinue) {
-    throw "Close MSFS before installing the replay package."
-}
 $base = Get-Item -LiteralPath $PackagePath
 if (-not $base.PSIsContainer -or $base.Name -eq $name) {
     throw "Expected the standard A32NX package directory: $PackagePath"
@@ -141,4 +138,4 @@ if (-not $SkipExampleFiles) {
     $examples | Copy-Item -Destination $work
     Write-Output "Work: $work"
 }
-Write-Output "Installed $destination. Select A32NX Replay / TestPilot. Rerun after updating A32NX."
+Write-Output "Installed $destination. Select A32NX Replay / TestPilot."

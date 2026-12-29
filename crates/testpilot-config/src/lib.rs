@@ -21,8 +21,8 @@ mod error;
 mod scenario;
 
 pub use config::{
-    Altitude, InitialisationConfig, InjectionConfig, LandingGear, Longitudinal, MassBalance,
-    RecordingConfig, WIND_AXES, valid_variable_component,
+    Altitude, InitialisationConfig, InjectionConfig, InjectionRanges, LandingGear, Longitudinal,
+    MassBalance, RecordingConfig, WIND_AXES, valid_variable_component,
 };
 pub use error::{ConfigError, InputError, ScenarioError};
 pub use scenario::{Sample, ScenarioCsv, SignalReader};

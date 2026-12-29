@@ -2,6 +2,81 @@ use super::*;
 use testpilot_core::Aircraft;
 
 #[test]
+fn negative_ias_before_and_after_loading_delays_gear_but_allows_acceleration() {
+    let (fixture, mut runtime, simulator) = flight_runtime(
+        "zfw = 49106.0\ngw = 61754.0\ngwcg = 28.9\nflaps = 3\nlanding_gear = 'up'\n\
+         pressure_altitude = 16050.0\ncalibrated_airspeed = 142.0\nroll = 0.9",
+    );
+    observations(&simulator, "L:A32NX_AIRFRAME_ZFW", [49106.0; 4]);
+    observations(&simulator, "L:A32NX_AIRFRAME_GW", [61754.0; 4]);
+    observations(&simulator, "L:A32NX_AIRFRAME_GW_CG_PERCENT_MAC", [28.9; 4]);
+    observations(&simulator, SIM_ON_GROUND, [1.0, 1.0, 0.0, 0.0]);
+    observations(
+        &simulator,
+        CALIBRATED_AIRSPEED,
+        [-31.31658172607422, -30.0, -0.1, 1.25],
+    );
+    runtime.pre_update().unwrap(); // Arm.
+    runtime.pre_update().unwrap(); // Observe for the deadline and load.
+    assert!(!writes_to(&simulator, CALIBRATED_AIRSPEED));
+    for (now, demand, retract) in [
+        (100.25, 0.0, false),
+        (100.50, 1.25, false),
+        (100.75, 2.5, true),
+    ] {
+        simulator.borrow_mut().time = duration(now);
+        simulator.borrow_mut().clear_operations();
+        runtime.pre_update().unwrap();
+        assert_eq!(last_write(&simulator.borrow(), CALIBRATED_AIRSPEED), demand);
+        assert_eq!(writes_to(&simulator, "K:GEAR_UP"), retract);
+        assert_no_telemetry(&fixture);
+    }
+    runtime.stop().unwrap();
+}
+
+#[test]
+fn forced_ias_offset_during_a_longer_altitude_ramp_does_not_carry_into_release() {
+    let (fixture, mut runtime, simulator) =
+        flight_runtime("pressure_altitude = 16050.0\ncalibrated_airspeed = 142.0");
+    runtime.pre_update().unwrap();
+    // The wind run showed 142.0165 kt for a 180.7643 kt command. Once the
+    // direct writes stopped, speed was close to the last command.
+    let mut demand = 36.0;
+    let mut altitude = 500.0;
+    let mut released_at = None;
+    for tick in 0..=80 {
+        let now = 100.0 + 0.5 * f64::from(tick);
+        let forced = tick > 0 && released_at.is_none();
+        let observed = if forced { demand - 38.7478 } else { demand };
+        observations(&simulator, CALIBRATED_AIRSPEED, [observed]);
+        observations(&simulator, PRESSURE_ALTITUDE, [altitude]);
+        observations(&simulator, PLANE_ALTITUDE, [altitude]);
+        simulator.borrow_mut().time = duration(now);
+        simulator.borrow_mut().clear_operations();
+        runtime.pre_update().unwrap();
+        if let Some(release) = released_at {
+            assert!(!writes_to(&simulator, CALIBRATED_AIRSPEED));
+            if now - release >= 4.5 {
+                assert_eq!(fixture.telemetry_contents().lines().count(), 1);
+                runtime.stop().unwrap();
+                return;
+            }
+        } else {
+            altitude = last_write(&simulator.borrow(), PLANE_ALTITUDE);
+            demand = last_write(&simulator.borrow(), CALIBRATED_AIRSPEED);
+            if writes_to(&simulator, AIRCRAFT_READY)
+                && last_write(&simulator.borrow(), AIRCRAFT_READY) == 1.0
+            {
+                assert_eq!(demand, 142.0);
+                released_at = Some(now);
+            }
+        }
+        assert_no_telemetry(&fixture);
+    }
+    panic!("speed and altitude did not settle");
+}
+
+#[test]
 fn speed_setup_verifies_three_unforced_seconds_then_stops_for_playback() {
     let (fixture, mut runtime, simulator) = flight_runtime("calibrated_airspeed = 250.0");
     runtime.pre_update().unwrap();
@@ -173,7 +248,10 @@ fn setup_failure_and_shutdown_release_the_ready_signal_once() {
         let (fixture, mut runtime, simulator) = flight_runtime(FLIGHT_CONDITION_SETTINGS);
         runtime.pre_update().unwrap();
         if fail_setup {
-            simulator.borrow_mut().failure = Some(Failure::Write(PLANE_ALTITUDE.to_owned()));
+            simulator
+                .borrow_mut()
+                .failures
+                .push(Failure::Write(PLANE_ALTITUDE.to_owned()));
             assert!(runtime.pre_update().is_err());
         } else {
             runtime.pre_update().unwrap();
@@ -205,8 +283,14 @@ fn failed_ready_writes_retain_errors_and_retry_before_accepting_another_arm() {
         if failure_point == "handoff" {
             observations(&simulator, PRESSURE_ALTITUDE, [10000.0]);
         }
-        simulator.borrow_mut().failure = Some(Failure::Write(AIRCRAFT_READY.to_owned()));
-        simulator.borrow_mut().fail_arming_reset = true;
+        simulator
+            .borrow_mut()
+            .failures
+            .push(Failure::Write(AIRCRAFT_READY.to_owned()));
+        simulator
+            .borrow_mut()
+            .failures
+            .push(Failure::Write(ARMED_VARIABLE.to_owned()));
         simulator.borrow_mut().time = duration(match failure_point {
             "start" => 100.0,
             "handoff" => 104.0,
@@ -243,8 +327,7 @@ fn failed_ready_writes_retain_errors_and_retry_before_accepting_another_arm() {
         );
 
         observations(&simulator, PRESSURE_ALTITUDE, [9500.0; 32]);
-        simulator.borrow_mut().failure = None;
-        simulator.borrow_mut().fail_arming_reset = false;
+        simulator.borrow_mut().failures.clear();
         simulator
             .borrow_mut()
             .string_reads
@@ -336,9 +419,9 @@ fn descent_with_delayed_thrust_captures_speed_before_crossing_geometric_height()
 }
 
 #[test]
-fn invalid_airspeed_correction_fails_before_submitting_any_new_commands() {
+fn non_finite_airspeed_during_the_ramp_fails_before_submitting_new_commands() {
     let (fixture, mut runtime, simulator) = flight_runtime("calibrated_airspeed = 250.0");
-    observations(&simulator, CALIBRATED_AIRSPEED, [0.0, 1000.0, 1000.0]);
+    observations(&simulator, CALIBRATED_AIRSPEED, [0.0, f64::NAN]);
     runtime.pre_update().unwrap();
     runtime.pre_update().unwrap();
     simulator.borrow_mut().time = duration(100.5);
@@ -346,12 +429,8 @@ fn invalid_airspeed_correction_fails_before_submitting_any_new_commands() {
     let error = runtime.pre_update().unwrap_err();
     assert!(matches!(
         error.downcast_ref::<InitialisationError>(),
-        Some(InitialisationError::InvalidAirspeedCorrection {
-            previous_demand: 0.0,
-            observed: 1000.0,
-            target: 2.5,
-            value: -2.5,
-        })
+        Some(InitialisationError::Readback(AdapterError::NonFiniteRead { variable, .. }))
+            if variable == CALIBRATED_AIRSPEED
     ));
     assert_eq!(
         simulator.borrow().operations.last(),

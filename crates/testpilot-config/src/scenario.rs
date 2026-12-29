@@ -232,8 +232,9 @@ impl SignalReader {
                 line,
             });
         }
-        let [minimum, maximum] = self.input.source_range;
-        if !(minimum..=maximum).contains(&value) {
+        if let Some([minimum, maximum]) = self.input.ranges.map(|ranges| ranges.source)
+            && !(minimum..=maximum).contains(&value)
+        {
             return Err(ScenarioError::ValueOutsideSourceRange {
                 signal: self.input.name.clone(),
                 value,
@@ -312,8 +313,7 @@ mod tests {
         let inputs = ["x", "y", "z"].map(|name| InjectionConfig {
             name: name.into(),
             variable: format!("L:{name}"),
-            source_range: [-1., 1.],
-            simulator_range: [-1., 1.],
+            ranges: None,
         });
         let mut streams = ScenarioCsv::open(&path, inputs.into()).unwrap().signals;
         for reader in &mut streams {

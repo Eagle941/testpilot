@@ -60,7 +60,10 @@ fn absent_or_empty_initialisation_advances_through_each_phase_without_detection(
 
         // No aircraft setup means no initialisation deadline or arming read.
         simulator.borrow_mut().time = duration(135.0);
-        simulator.borrow_mut().failure = Some(Failure::Read(ARMED_VARIABLE.to_owned()));
+        simulator
+            .borrow_mut()
+            .failures
+            .push(Failure::Read(ARMED_VARIABLE.to_owned()));
         simulator.borrow_mut().clear_operations();
         runtime.pre_update().unwrap();
         assert!(simulator.borrow().operations.is_empty());
@@ -94,7 +97,9 @@ fn construction_resets_arming_and_propagates_reset_failures() {
     );
 
     let mut simulator = FakeSimulator::new(Duration::ZERO);
-    simulator.failure = Some(Failure::Write(ARMED_VARIABLE.to_owned()));
+    simulator
+        .failures
+        .push(Failure::Write(ARMED_VARIABLE.to_owned()));
     let simulator = Rc::new(RefCell::new(simulator));
     let result = Runtime::new(fixture.config_path.clone(), SharedSimulator(simulator));
     match result {
@@ -484,7 +489,10 @@ fn running_ignores_arming_changes_until_completion_and_requires_a_fresh_start() 
     runtime.pre_update().unwrap();
     runtime.pre_update().unwrap();
 
-    simulator.borrow_mut().failure = Some(Failure::Read(ARMED_VARIABLE.to_owned()));
+    simulator
+        .borrow_mut()
+        .failures
+        .push(Failure::Read(ARMED_VARIABLE.to_owned()));
     for (elapsed, armed) in [(0.25, 0.0), (0.5, 1.0)] {
         simulator.borrow_mut().time = duration(30.0 + elapsed);
         simulator
@@ -531,7 +539,7 @@ fn running_ignores_arming_changes_until_completion_and_requires_a_fresh_start() 
     );
 
     // Reflect the successful reset in the fake's read queue.
-    simulator.borrow_mut().failure = None;
+    simulator.borrow_mut().failures.clear();
     simulator
         .borrow_mut()
         .reads
@@ -746,7 +754,9 @@ fn injection_failures_include_the_signal_and_prevent_sampling() {
     let fixture = Fixture::new(CONFIG);
     let mut simulator = FakeSimulator::new(duration(50.0));
     simulator.queue_reads(ARMED_VARIABLE, [1.0]);
-    simulator.failure = Some(Failure::Write("K:AXIS_ELEVATOR_SET".to_owned()));
+    simulator
+        .failures
+        .push(Failure::Write("K:AXIS_ELEVATOR_SET".to_owned()));
     let (mut runtime, simulator) = runtime(&fixture, simulator);
     simulator.borrow_mut().clear_operations();
 
@@ -769,7 +779,7 @@ fn injection_failures_include_the_signal_and_prevent_sampling() {
             true
         }
     }));
-    simulator.borrow_mut().failure = None;
+    simulator.borrow_mut().failures.clear();
     runtime.stop().unwrap();
 }
 
@@ -778,7 +788,9 @@ fn sampling_failures_include_the_signal_after_input_injection() {
     let fixture = Fixture::new(CONFIG);
     let mut simulator = FakeSimulator::new(duration(60.0));
     simulator.queue_reads(ARMED_VARIABLE, [1.0]);
-    simulator.failure = Some(Failure::Read("A:PLANE PITCH DEGREES".to_owned()));
+    simulator
+        .failures
+        .push(Failure::Read("A:PLANE PITCH DEGREES".to_owned()));
     let (mut runtime, simulator) = runtime(&fixture, simulator);
     simulator.borrow_mut().clear_operations();
 
@@ -817,7 +829,7 @@ fn sampling_failures_include_the_signal_after_input_injection() {
         })
         .expect("recording was not sampled");
     assert!(injection_index < sampling_index);
-    simulator.borrow_mut().failure = None;
+    simulator.borrow_mut().failures.clear();
     runtime.stop().unwrap();
 }
 
@@ -956,8 +968,14 @@ fn clock_failure_retains_output_and_failed_reset_requires_a_manual_edge() {
     runtime.pre_update().unwrap();
     simulator.borrow_mut().time = duration(100.5);
     runtime.pre_update().unwrap();
-    simulator.borrow_mut().failure = Some(Failure::SimulationTime);
-    simulator.borrow_mut().fail_arming_reset = true;
+    simulator
+        .borrow_mut()
+        .failures
+        .push(Failure::SimulationTime);
+    simulator
+        .borrow_mut()
+        .failures
+        .push(Failure::Write(ARMED_VARIABLE.to_owned()));
     simulator.borrow_mut().clear_operations();
     let error = runtime.pre_update().unwrap_err();
     assert!(matches!(
@@ -973,7 +991,10 @@ fn clock_failure_retains_output_and_failed_reset_requires_a_manual_edge() {
     );
     assert!(fixture.telemetry_contents().ends_with("\n0.5,0.5\n"));
     let partial_telemetry = fixture.telemetry_contents();
-    simulator.borrow_mut().failure = None;
+    simulator
+        .borrow_mut()
+        .failures
+        .retain(|f| *f != Failure::SimulationTime);
     // The stale high value must neither start a run nor trigger another reset.
     observations(&simulator, ARMED_VARIABLE, [1.0, 0.0, 1.0]);
     simulator.borrow_mut().clear_operations();
@@ -994,7 +1015,7 @@ fn clock_failure_retains_output_and_failed_reset_requires_a_manual_edge() {
     runtime.pre_update().unwrap();
     simulator.borrow_mut().time = duration(101.0);
     runtime.pre_update().unwrap();
-    simulator.borrow_mut().fail_arming_reset = false;
+    simulator.borrow_mut().failures.clear();
     runtime.stop().unwrap();
     assert!(fixture.telemetry_contents().ends_with("\n0,0\n0.5,0.5\n"));
     assert_eq!(fs::read_to_string(archived).unwrap(), partial_telemetry);

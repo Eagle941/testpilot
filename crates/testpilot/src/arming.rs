@@ -32,7 +32,7 @@ impl Arming {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use testpilot_a32nx::testing::{FakeSimulator, write_operations};
+    use testpilot_a32nx::testing::{Failure, FakeSimulator, write_operations};
 
     #[test]
     fn only_an_exact_zero_to_one_edge_arms() {
@@ -59,7 +59,7 @@ mod tests {
         let mut arming = Arming::default();
         arming.reset(&mut simulator).unwrap();
         simulator.clear_operations();
-        simulator.fail_arming_reset = true;
+        simulator.failures.push(Failure::Write(VARIABLE.to_owned()));
         assert!(arming.reset(&mut simulator).is_err());
         simulator.queue_reads(VARIABLE, [1.0, 0.0, 1.0]);
         assert!(!arming.triggered(&mut simulator).unwrap());

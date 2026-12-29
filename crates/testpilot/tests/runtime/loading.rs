@@ -54,7 +54,7 @@ fn loading_finishes_before_any_reposition_commands_and_ramps_start_from_fresh_ob
             "K:GEAR_UP",
         ]
         .into_iter()
-        .chain(ATTITUDE_VARIABLES.iter().map(|(name, _, _)| *name))
+        .chain(ATTITUDE_VARIABLES)
         {
             assert!(
                 !writes_to(&simulator, event),
@@ -122,7 +122,7 @@ fn loading_without_reposition_enters_playback_when_the_actual_masses_are_ready()
         VERTICAL_SPEED,
     ]
     .into_iter()
-    .chain(ATTITUDE_VARIABLES.iter().map(|(name, _, _)| *name))
+    .chain(ATTITUDE_VARIABLES)
     {
         simulator.borrow_mut().reads.remove(variable);
     }
@@ -309,8 +309,10 @@ fn setup_failure_timeout_and_shutdown_restore_fuel_burn() {
         observations(&simulator, "L:A32NX_AIRFRAME_GW_CG_PERCENT_MAC", [25.0]);
         runtime.pre_update().unwrap();
         if exit == "setup" {
-            simulator.borrow_mut().failure =
-                Some(Failure::Write("L:A32NX_PAX_A_DESIRED".to_owned()));
+            simulator
+                .borrow_mut()
+                .failures
+                .push(Failure::Write("L:A32NX_PAX_A_DESIRED".to_owned()));
             assert!(runtime.pre_update().is_err());
         } else {
             runtime.pre_update().unwrap();
@@ -348,7 +350,10 @@ fn failed_fuel_or_ready_release_attempts_both_and_retries_only_the_failed_write(
         observations(&simulator, "L:A32NX_AIRFRAME_GW_CG_PERCENT_MAC", [25.0]);
         runtime.pre_update().unwrap();
         runtime.pre_update().unwrap();
-        simulator.borrow_mut().failure = Some(Failure::Write(failed.to_owned()));
+        simulator
+            .borrow_mut()
+            .failures
+            .push(Failure::Write(failed.to_owned()));
         simulator.borrow_mut().clear_operations();
         assert!(
             matches!(runtime.stop().unwrap_err().downcast_ref::<AdapterError>(), Some(AdapterError::WriteFailed {variable,..}) if variable==failed)
@@ -359,7 +364,7 @@ fn failed_fuel_or_ready_release_attempts_both_and_retries_only_the_failed_write(
         assert!(runtime.pre_update().is_err());
         assert_eq!(simulator.borrow().operations.len(), 1);
         assert!(writes_to(&simulator, failed));
-        simulator.borrow_mut().failure = None;
+        simulator.borrow_mut().failures.clear();
         observations(&simulator, ARMED_VARIABLE, [0.0]);
         simulator.borrow_mut().clear_operations();
         runtime.pre_update().unwrap();
@@ -389,7 +394,10 @@ fn unavailable_fuel_inhibit_state_fails_before_setup_writes() {
                 simulator.borrow_mut().reads.remove(DEVELOPER_STATE);
             }
             "read" => {
-                simulator.borrow_mut().failure = Some(Failure::Read(DEVELOPER_STATE.to_owned()));
+                simulator
+                    .borrow_mut()
+                    .failures
+                    .push(Failure::Read(DEVELOPER_STATE.to_owned()));
             }
             _ => observations(&simulator, DEVELOPER_STATE, [f64::NAN]),
         }

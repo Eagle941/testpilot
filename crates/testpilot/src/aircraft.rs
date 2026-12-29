@@ -12,13 +12,15 @@ pub fn detect(
     simulator: &mut dyn Simulator,
     targets: Option<InitialisationConfig>,
     now: Duration,
-) -> Option<SelectedAircraft> {
-    let targets = targets?;
-    if a32nx::supported(simulator) {
-        return Some(Box::new(Integration(a32nx::Setup::new(targets, now))));
+) -> Result<Option<SelectedAircraft>, AdapterError> {
+    let Some(targets) = targets else {
+        return Ok(None);
+    };
+    if a32nx::supported(simulator)? {
+        return Ok(Some(Box::new(Integration(a32nx::Setup::new(targets, now)))));
     }
     println!("TESTPILOT: skipping setup for unsupported or unidentified aircraft");
-    None
+    Ok(None)
 }
 
 /// Convert an aircraft's errors only at the gauge boundary.

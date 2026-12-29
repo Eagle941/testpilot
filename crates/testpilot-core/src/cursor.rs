@@ -53,17 +53,19 @@ impl Cursor {
         self.next.is_none() && elapsed > self.previous.time
     }
 
-    /// Evaluate a bracket established by advance and convert to simulator units.
+    /// Interpolate in CSV units before applying any configured scaling.
     pub fn value(&self, elapsed: Duration) -> Result<f32, PlaybackError> {
         let value = match self.next {
             Some(end) => interpolate(self.previous, end, elapsed),
             None => self.previous.value,
         };
         let input = self.input();
-        convert(value, input.source_range, input.simulator_range).ok_or_else(|| {
-            PlaybackError::Conversion {
-                signal: input.name.clone(),
-            }
+        let result = match input.ranges {
+            Some(ranges) => convert(value, ranges.source, ranges.simulator),
+            None => value.is_finite().then_some(value),
+        };
+        result.ok_or_else(|| PlaybackError::Conversion {
+            signal: input.name.clone(),
         })
     }
 }

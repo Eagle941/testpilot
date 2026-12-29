@@ -38,6 +38,12 @@ impl InputBindings {
         Self { variables, wind }
     }
 
+    /// Gather the configured axes in north/east/down order, leaving absent axes calm.
+    pub fn wind(&self, values: &[f32]) -> Option<[f32; 3]> {
+        (self.variables.len() < values.len())
+            .then(|| self.wind.map(|index| index.map_or(0.0, |i| values[i])))
+    }
+
     /// Check mixed frames before any writes. Wind-only frames can rely on
     /// validation at publication because no other command can precede them.
     pub fn apply(
@@ -46,8 +52,7 @@ impl InputBindings {
         signals: &[Cursor],
         values: &[f32],
     ) -> Result<(), InjectionError> {
-        let wind = (self.variables.len() < values.len())
-            .then(|| self.wind.map(|index| index.map_or(0.0, |i| values[i])));
+        let wind = self.wind(values);
         if let Some(vector) = wind
             && !self.variables.is_empty()
         {
