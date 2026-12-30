@@ -45,6 +45,14 @@ pub enum InitialisationError {
     #[error("invalid initialisation target {field}: {value}; must be finite and strictly positive")]
     InvalidFlightConditionTarget { field: &'static str, value: f64 },
     #[error(
+        "cannot convert CAS {cas} kt to finite TAS at {pressure} hPa and {temperature} degrees Celsius"
+    )]
+    InvalidTrueAirspeed {
+        cas: f64,
+        pressure: f64,
+        temperature: f64,
+    },
+    #[error(
         "pressure-altitude correction from {plane_altitude} ft geometric and {pressure_altitude} ft pressure altitude to {target} ft produced non-finite demand {value}"
     )]
     InvalidAltitudeCorrection {

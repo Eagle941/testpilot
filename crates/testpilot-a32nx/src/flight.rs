@@ -9,6 +9,7 @@ use std::time::Duration;
 use testpilot_config::{InitialisationConfig, Longitudinal};
 use testpilot_core::Simulator;
 
+use crate::air_data::{self, Speeds};
 use crate::airspeed::{self, A32nxAirspeed};
 use crate::altitude::{A32nxAltitude, AltitudeReference};
 use crate::equipment::Equipment;
@@ -156,7 +157,7 @@ pub enum Phase {
         /// Recheck the pre-command bank rate while natural feedback is suspended.
         bank: Option<Orientation>,
     },
-    /// Reposition to the measured seed without commanding IAS or trim.
+    /// Reposition to the measured seed without commanding speed or trim.
     FinalRamp(PitchApproach),
     /// Approach the requested altitude with pitch feedback.
     Capturing(PitchApproach),
@@ -300,7 +301,7 @@ impl Flight {
     }
 
     /// Read flight conditions before any writes. Gear shares both the airborne
-    /// check for pitch feedback and the indicated speed for throttle control.
+    /// check for pitch feedback and the IAS/Mach readings for speed setup.
     fn observe_conditions(
         &mut self,
         sim: &mut dyn Simulator,
@@ -363,7 +364,7 @@ impl Flight {
         sim: &mut dyn Simulator,
         now: Duration,
         phase: &Phase,
-        gear_speed: Option<f64>,
+        gear_speed: Option<Speeds>,
         gear_pending: bool,
     ) -> Result<airspeed::Command, InitialisationError> {
         let Some(target) = self
@@ -372,14 +373,15 @@ impl Flight {
         else {
             return Ok(airspeed::Command::default());
         };
-        let observed = match gear_speed {
-            Some(speed) => speed,
-            None => airspeed::read_calibrated(sim)?,
+        let (indicated, mach) = match gear_speed {
+            Some(speed) => (speed.indicated, Some(speed.mach)),
+            None => (air_data::read_indicated(sim)?, None),
         };
         if let Some(speed) = &mut self.speed {
-            return speed.advance(observed, now, gear_pending);
+            return speed.advance(sim, indicated, mach, now, gear_pending);
         }
-        let (speed, command) = A32nxAirspeed::prepare(observed, target, now, gear_pending)?;
+        let (speed, command) =
+            A32nxAirspeed::prepare(sim, indicated, mach, target, now, gear_pending)?;
         self.speed = Some(speed);
         Ok(command)
     }
@@ -478,7 +480,7 @@ impl Flight {
     }
 
     /// Explicit pitch must settle at the seed. A level pitch seed for vertical
-    /// speed is released as soon as both ramps have completed.
+    /// speed is released once both ramps meet their release conditions.
     fn ready_for_release(&self, phase: &Phase, frame: &Frame) -> bool {
         !phase.released()
             && (self.profile.pitch().is_none()
@@ -487,7 +489,10 @@ impl Flight {
                 .altitude
                 .as_ref()
                 .is_none_or(A32nxAltitude::ready_for_release)
-            && self.speed.as_ref().is_none_or(A32nxAirspeed::ramp_finished)
+            && self
+                .speed
+                .as_ref()
+                .is_none_or(A32nxAirspeed::ready_for_release)
     }
 
     /// Begin verification only once the simulator has accepted the release.

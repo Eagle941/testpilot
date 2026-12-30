@@ -46,7 +46,7 @@ fn loading_finishes_before_any_reposition_commands_and_ramps_start_from_fresh_ob
         }
         for event in [
             PLANE_ALTITUDE,
-            CALIBRATED_AIRSPEED,
+            TRUE_AIRSPEED,
             THROTTLE_EVENTS[0],
             THROTTLE_EVENTS[1],
             "K:AXIS_ELEV_TRIM_SET",
@@ -99,7 +99,7 @@ fn loading_finishes_before_any_reposition_commands_and_ramps_start_from_fresh_ob
             assert!(writes_to(&simulator, event));
         }
         if now == 135.0 {
-            assert_eq!(last_write(&simulator.borrow(), CALIBRATED_AIRSPEED), 210.0);
+            assert!((last_write(&simulator.borrow(), TRUE_AIRSPEED) - 210.0).abs() < 1e-9);
             assert_eq!(
                 last_write(&simulator.borrow(), THROTTLE_EVENTS[0]),
                 IDLE_AXIS
@@ -186,7 +186,7 @@ fn loading_timeout_restores_ready_and_reports_the_unstarted_reposition_targets()
             now == 100.0
         );
         assert!(!writes_to(&simulator, PLANE_ALTITUDE));
-        assert!(!writes_to(&simulator, CALIBRATED_AIRSPEED));
+        assert!(!writes_to(&simulator, TRUE_AIRSPEED));
         assert_no_telemetry(&fixture);
     }
     simulator.borrow_mut().time = duration(222.0);

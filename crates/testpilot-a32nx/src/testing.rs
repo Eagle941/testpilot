@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use testpilot_core::{AdapterError, Simulator};
 
-use crate::airspeed::CALIBRATED_AIRSPEED;
+use crate::air_data::{AIRSPEED_MACH, CALIBRATED_AIRSPEED, TRUE_AIRSPEED};
 use crate::altitude::{PLANE_ALTITUDE, PRESSURE_ALTITUDE};
 use crate::flaps::MOVEMENT_VARIABLES;
 use crate::flight_path::VERTICAL_SPEED;
-use crate::landing_gear::{AIRSPEED_MACH, GEAR_VARIABLES, SIM_ON_GROUND};
+use crate::landing_gear::{GEAR_VARIABLES, SIM_ON_GROUND};
 use crate::orientation::{BANK, PITCH, PITCH_RATE, ROLL_RATE};
 use crate::overrides::DEVELOPER_STATE;
 
@@ -39,7 +39,8 @@ pub struct FakeSimulator {
     pub reads: HashMap<String, VecDeque<f64>>,
     pub operations: Vec<Operation>,
     pub write_units: Vec<(String, Option<String>)>,
-    pub echo_airspeed_write: bool,
+    /// Standard atmosphere response for tests without explicit TAS or Mach samples.
+    sea_level_tas: Option<f64>,
     pub failures: Vec<Failure>,
     pub string_reads: VecDeque<Result<String, AdapterError>>,
 }
@@ -55,7 +56,7 @@ impl FakeSimulator {
             ]),
             operations: Vec::new(),
             write_units: Vec::new(),
-            echo_airspeed_write: false,
+            sea_level_tas: None,
             failures: Vec::new(),
             string_reads: VecDeque::new(),
         }
@@ -135,9 +136,8 @@ impl Simulator for FakeSimulator {
                 value,
             });
         }
-        if self.echo_airspeed_write && variable == CALIBRATED_AIRSPEED {
-            self.reads
-                .insert(variable.to_owned(), VecDeque::from([value]));
+        if self.sea_level_tas.is_some() && variable == TRUE_AIRSPEED {
+            self.sea_level_tas = Some(value);
         }
         Ok(())
     }
@@ -161,13 +161,19 @@ impl Simulator for FakeSimulator {
                 variable: variable.to_owned(),
             });
         }
-        let value = self
-            .reads
-            .get_mut(variable)
-            .and_then(VecDeque::pop_front)
-            .ok_or_else(|| AdapterError::ReadFailed {
-                variable: variable.to_owned(),
-            })?;
+        let value = match self.reads.get_mut(variable) {
+            Some(samples) => samples.pop_front(),
+            None => self.sea_level_tas.and_then(|tas| match variable {
+                TRUE_AIRSPEED => Some(tas),
+                AIRSPEED_MACH => Some(tas / 661.4786),
+                "A:AMBIENT PRESSURE" => Some(1013.25),
+                "A:AMBIENT TEMPERATURE" => Some(15.0),
+                _ => None,
+            }),
+        }
+        .ok_or_else(|| AdapterError::ReadFailed {
+            variable: variable.to_owned(),
+        })?;
         if !value.is_finite() {
             return Err(AdapterError::NonFiniteRead {
                 variable: variable.to_owned(),
@@ -229,6 +235,8 @@ pub fn lever_simulator() -> FakeSimulator {
 
 /// Queue nominal flight observations for controller and runtime tests.
 pub fn flight_observations(simulator: &mut FakeSimulator) {
+    simulator.sea_level_tas = Some(240.0);
+    simulator.reads.remove(AIRSPEED_MACH);
     simulator.set_reads(PRESSURE_ALTITUDE, [9500.0; 16]);
     simulator.set_reads(PLANE_ALTITUDE, [10000.0; 16]);
     simulator.set_reads(CALIBRATED_AIRSPEED, [240.0; 16]);

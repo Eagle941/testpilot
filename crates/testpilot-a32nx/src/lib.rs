@@ -13,6 +13,7 @@
     )
 )]
 
+mod air_data;
 mod airspeed;
 mod altitude;
 mod configuration;

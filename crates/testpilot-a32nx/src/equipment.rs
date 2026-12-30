@@ -6,6 +6,7 @@
 
 use crate::{
     InitialisationError,
+    air_data::Speeds,
     flaps::A32nxFlaps,
     landing_gear::A32nxLandingGear,
     ths::{self, A32nxThs},
@@ -78,12 +79,12 @@ impl Equipment {
         Ok(())
     }
 
-    /// Reuse gear IAS for the speed ramp when both are requested.
+    /// Reuse gear IAS and Mach for the speed ramp when both are requested.
     pub fn observe(
         &mut self,
         sim: &mut dyn Simulator,
         airborne_checked: bool,
-    ) -> Result<Option<f64>, InitialisationError> {
+    ) -> Result<Option<Speeds>, InitialisationError> {
         self.gear
             .as_mut()
             .map(|gear| gear.observe(sim, airborne_checked))
@@ -168,7 +169,7 @@ impl Equipment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::airspeed::CALIBRATED_AIRSPEED;
+    use crate::air_data::CALIBRATED_AIRSPEED;
     use crate::landing_gear::{GEAR_VARIABLES, SIM_ON_GROUND};
     use crate::testing::*;
     use testpilot_config::LandingGear;
@@ -196,7 +197,14 @@ mod tests {
         ] {
             sim.clear_operations();
             sim.set_reads(CALIBRATED_AIRSPEED, [knots]);
-            assert_eq!(equipment.observe(&mut sim, false).unwrap(), Some(knots));
+            assert_eq!(
+                equipment
+                    .observe(&mut sim, false)
+                    .unwrap()
+                    .unwrap()
+                    .indicated,
+                knots
+            );
             equipment.submit_gear(&mut sim).unwrap();
             assert_eq!(sim.writes_to("K:GEAR_UP"), command);
             equipment.check_readiness(&mut sim).unwrap();

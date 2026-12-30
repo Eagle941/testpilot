@@ -52,35 +52,9 @@ jobs:
             shell: [powershell, pwsh]
     steps:
       - uses: actions/checkout@v7
-      - name: Install and update a temporary replay aircraft
+      - name: Test simulator discovery and replay installation
         shell: ${{ matrix.shell }}
-        run: |
-            $root = "$env:RUNNER_TEMP\Replay install"
-            $env:LOCALAPPDATA = "$root\Local"
-            $base = "$root\Community\flybywire-aircraft-a320-neo"
-            $plane = "$base\SimObjects\AirPlanes\FlyByWire_A320_NEO"
-            $replay = "$root\Community\testpilot-a32nx-replay"
-            $work = "$env:LOCALAPPDATA\Packages\Microsoft.FlightSimulator_8wekyb3d8bbwe\LocalState\packages\testpilot-a32nx-replay\work"
-            New-Item -ItemType Directory -Path "$plane\panel", "$root\scripts\dev-env", "$root\target\wasm32-wasip1\release" | Out-Null
-            Copy-Item -LiteralPath scripts\install.ps1 -Destination "$root\scripts"
-            Copy-Item -LiteralPath example -Destination $root -Recurse
-            '@echo test>target\wasm32-wasip1\release\testpilot-msfs.wasm' | Set-Content "$root\scripts\dev-env\run.cmd" -Encoding Ascii
-            '{"package_version":"0.14.0","minimum_game_version":"1.39.0.0"}' | Set-Content "$base\manifest.json"
-            '[FLTSIM.0]' | Set-Content "$plane\aircraft.cfg"
-            '[VCockpit01]' | Set-Content "$plane\panel\panel.cfg"
-
-            & "$root\scripts\install.ps1" $base
-            if (-not (Test-Path "$work\scenario.csv")) { throw "Missing example" }
-            $layout = Get-Content "$replay\layout.json" -Raw | ConvertFrom-Json
-            $manifest = Get-Content "$replay\manifest.json" -Raw | ConvertFrom-Json
-            if ($layout.content.Count -ne 3 -or $manifest.dependencies[0].package_version -ne '0.14.0') { throw "Invalid package metadata" }
-            'custom' | Set-Content "$work\scenario.csv"
-            & "$root\scripts\install.ps1" $base -SkipExampleFiles
-            if ((Get-Content "$work\scenario.csv") -ne 'custom') { throw "Overwrote scenario" }
-            if ((Get-Content "$plane\panel\panel.cfg" -Raw).Trim() -ne '[VCockpit01]') { throw "Modified base panel" }
-            $panel = "$replay\SimObjects\AirPlanes\TestPilot_A32NX_Replay\panel.replay"
-            if ((Get-Content "$panel\panel.cfg") -notcontains '[VCockpit02]') { throw "Wrong cockpit section" }
-            if ((Get-Content "$panel\testpilot.wasm") -ne 'test') { throw "Wrong WASM" }
+        run: .\scripts\test-install.ps1
 
   wasm:
     name: MSFS WASM build

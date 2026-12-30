@@ -28,6 +28,7 @@ const ARMED_VARIABLE: &str = "L:REPLAYER_ARMED";
 const AIRCRAFT_READY: &str = "L:A32NX_IS_READY";
 const DEVELOPER_STATE: &str = "L:A32NX_DEVELOPER_STATE";
 const CALIBRATED_AIRSPEED: &str = "A:AIRSPEED INDICATED";
+const TRUE_AIRSPEED: &str = "A:AIRSPEED TRUE";
 const PLANE_ALTITUDE: &str = "A:PLANE ALTITUDE";
 const PLANE_ALT_ABOVE_GROUND: &str = "A:PLANE ALT ABOVE GROUND";
 const PRESSURE_ALTITUDE: &str = "A:PRESSURE ALTITUDE";
@@ -273,6 +274,18 @@ fn flight_runtime(settings: &str) -> (Fixture, Runtime, SimulatorHandle) {
 
     flight_observations(&mut simulator.borrow_mut());
     (fixture, runtime, simulator)
+}
+
+/// Submit the initial setpoint, then supply two later samples 250 ms apart.
+fn complete_speed_dwell(runtime: &mut Runtime, simulator: &SimulatorHandle) {
+    for time in [100.0, 100.25, 100.5] {
+        simulator.borrow_mut().time = duration(time);
+        runtime.pre_update().unwrap();
+        assert_eq!(
+            last_write(&simulator.borrow(), AIRCRAFT_READY),
+            if time < 100.5 { 0.0 } else { 1.0 }
+        );
+    }
 }
 
 fn settle_250_knots(

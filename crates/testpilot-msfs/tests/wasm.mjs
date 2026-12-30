@@ -16,7 +16,7 @@ const ARMED = "REPLAYER_ARMED";
 
 function gauge(t, {
     input = "L:TEST", setup = "", simvars = {}, setters = [],
-    status = 1, modelAvailable = true, faultAt, primeWind = input === "WIND:X",
+    status = 1, modelAvailable = true, faultAt, primeWind = input === "WIND:X", atmosphereStride = 308,
 } = {}) {
     const work = mkdtempSync(join(tmpdir(), "testpilot-"));
     const log = join(work, "gauge.log");
@@ -130,13 +130,22 @@ ${setup ? "[initialisation]\n" + setup : ""}
         event(POST_KILL);
         wasm.free(model);
     };
-    // One valid atmosphere point returns east, up and north wind in ft/s.
-    function sampleWind() {
-        const point = wasm.malloc(308 + 12 + 4);
-        memory().fill(0, point, point + 308);
-        memory().writeFloatLE(0.0017, point + 92);
-        wasm.process_atmosphere_points_callback(1, point, 308, point + 308, point + 320);
-        const wind = [0, 4, 8].map(offset => memory().readFloatLE(point + 308 + offset));
+    // Every point keeps its own density and receives the same east/up/north wind in ft/s.
+    function sampleWind(densities = [0.0017]) {
+        const count = densities.length;
+        const size = count * atmosphereStride;
+        const point = wasm.malloc(size + count * 16);
+        const windAt = point + size, densityAt = windAt + count * 12;
+        memory().fill(0xa5, point, point + size);
+        densities.forEach((density, i) => memory().writeFloatLE(density, point + i * atmosphereStride + 92));
+        const original = Buffer.from(memory().subarray(point, point + size));
+        wasm.process_atmosphere_points_callback(count, point, atmosphereStride, windAt, densityAt);
+        const wind = [0, 4, 8].map(offset => memory().readFloatLE(windAt + offset));
+        densities.forEach((density, i) => {
+            assert.equal(memory().readFloatLE(densityAt + i * 4), Math.fround(density));
+            assert.deepEqual([0, 4, 8].map(offset => memory().readFloatLE(windAt + i * 12 + offset)), wind);
+        });
+        assert.deepEqual(memory().subarray(point, point + size), original);
         wasm.free(point);
         return wind;
     }
@@ -199,6 +208,23 @@ test("a scenario without wind reports calm once even with a working callback", t
     sim.update(8);
     assert.match(sim.log(), /wind stays calm, no WIND inputs in \/work\/replayer_config.toml/);
     assert.equal(sim.log().match(/process_atmosphere_points_callback/g)?.length, 1);
+});
+
+test("MSFS 2024 atmosphere batches permit replay and preserve each point's density", t => {
+    const sim = gauge(t, { input: "WIND:X", atmosphereStride: 320 });
+    const densities = [0.002, 0.0015, 0.001];
+    assert.deepEqual(sim.sampleWind(densities), [0, 0, 0]);
+    sim.locals[ARMED] = 1;
+    sim.updateAt(0);
+    const wind = sim.sampleWind(densities);
+    assert.equal(Math.abs(wind[0]), 0);
+    assert.equal(Math.abs(wind[1]), 0);
+    assert.ok(Math.abs(wind[2] - 2 / 0.3048) < 0.00001);
+    sim.update(5);
+    assert.deepEqual(sim.sampleWind(densities), [0, 0, 0]);
+    assert.match(sim.log(), /stride=320/);
+    assert.doesNotMatch(sim.log(), /TESTPILOT ERROR/);
+    assert.equal(sim.telemetry(), "alt.time,alt.value,x.time,x.value\n0,12345,0,2\n1,12345,1,3\n");
 });
 
 for (const calls of [0, 1]) {
@@ -360,6 +386,56 @@ test("non-finite A20N readiness aborts arming instead of skipping setup", t => {
     assert.equal(sim.locals.TEST, 2);
 });
 
+test("TAS positioning uses atmospheric data and waits for Mach confirmation before release", t => {
+    const simvars = {
+        "(A:PLANE PITCH DEGREES, degrees)": 0,
+        "(A:PLANE BANK DEGREES, degrees)": 0,
+        "(A:ROTATION VELOCITY BODY X, degree per second)": 0,
+        "(A:ROTATION VELOCITY BODY Z, degree per second)": 0,
+        "(A:VERTICAL SPEED, feet/minute)": 0,
+        "(A:AIRSPEED INDICATED, knots)": 142,
+        "(A:AIRSPEED TRUE, knots)": 127.255127,
+        "(A:AIRSPEED MACH, mach)": 0.203582,
+        "(A:AMBIENT PRESSURE, millibars)": 547.968933,
+        "(A:AMBIENT TEMPERATURE, celsius)": -15.8375,
+    };
+    const sim = gauge(t, {
+        setup: "calibrated_airspeed = 142.0",
+        input: "WIND:X", atmosphereStride: 320, simvars,
+        setters: [
+            "A:PLANE PITCH DEGREES, degrees", "A:PLANE BANK DEGREES, degrees",
+            "A:ROTATION VELOCITY BODY X, degree per second",
+            "A:ROTATION VELOCITY BODY Z, degree per second",
+            "A:AIRSPEED TRUE, knots",
+            "K:THROTTLE1_AXIS_SET_EX1", "K:THROTTLE2_AXIS_SET_EX1",
+            "K:AXIS_ELEVATOR_SET", "K:AXIS_AILERONS_SET",
+        ],
+    });
+    sim.locals[ARMED] = 1;
+    sim.updateAt(100);
+    for (const time of [100, 100.25, 100.5]) sim.updateAt(time);
+    assert.equal(sim.locals.A32NX_IS_READY, 0);
+    const tasWrites = () => sim.calls.filter(call => call.endsWith("(>A:AIRSPEED TRUE, knots)"));
+    assert.equal(tasWrites().length, 3);
+    for (const write of tasWrites()) assert.ok(Math.abs(parseFloat(write) - 181.60) < 0.01);
+    simvars["(A:AIRSPEED INDICATED, knots)"] = 103.19;
+    simvars["(A:AIRSPEED TRUE, knots)"] = 181.80;
+    simvars["(A:AIRSPEED MACH, mach)"] = 0.290911;
+    sim.updateAt(101);
+    assert.equal(sim.locals.A32NX_IS_READY, 0);
+    sim.updateAt(101.25);
+    assert.equal(sim.locals.A32NX_IS_READY, 1);
+    assert.match(sim.log(), /speed release .*command_tas=181\.60.*ias=103\.19.*calculated_cas=142\.19/);
+    simvars["(A:AIRSPEED INDICATED, knots)"] = 142;
+    for (const time of [101.5, 101.5, 101.75, 102.25, 102.75, 103.75, 104.75]) sim.updateAt(time);
+    assert.equal(sim.telemetry(), undefined);
+    sim.updateAt(105.75);
+    assert.ok(sim.telemetry());
+    assert.equal(tasWrites().length, 5);
+    assert.deepEqual(Array.from(sim.log().matchAll(/speed after release .*?elapsed=([\d.]+)/g), m => m[1]),
+        ["0.250", "0.500", "1.000", "1.500"]);
+});
+
 test("deadline immediately after second pitch release leaves the gauge usable", t => {
     const simvars = {
         "(A:PLANE PITCH DEGREES, degrees)": -0.2,
@@ -368,6 +444,10 @@ test("deadline immediately after second pitch release leaves the gauge usable", 
         "(A:ROTATION VELOCITY BODY Z, degree per second)": 0,
         "(A:SIM ON GROUND, bool)": 0,
         "(A:AIRSPEED INDICATED, knots)": 133,
+        "(A:AIRSPEED TRUE, knots)": 133,
+        "(A:AIRSPEED MACH, mach)": 133 / 661.4786,
+        "(A:AMBIENT PRESSURE, millibars)": 1013.25,
+        "(A:AMBIENT TEMPERATURE, celsius)": 15,
     };
     const sim = gauge(t, {
         setup: "geometric_height = 505.0\ncalibrated_airspeed = 133.0\npitch = 0.2",
@@ -376,7 +456,7 @@ test("deadline immediately after second pitch release leaves the gauge usable", 
             "A:PLANE PITCH DEGREES, degrees", "A:PLANE BANK DEGREES, degrees",
             "A:ROTATION VELOCITY BODY X, degree per second",
             "A:ROTATION VELOCITY BODY Z, degree per second",
-            "A:PLANE ALTITUDE, feet", "A:AIRSPEED INDICATED, knots",
+            "A:PLANE ALTITUDE, feet", "A:AIRSPEED TRUE, knots",
             "K:THROTTLE1_AXIS_SET_EX1", "K:THROTTLE2_AXIS_SET_EX1",
             "K:AXIS_ELEVATOR_SET", "K:AXIS_AILERONS_SET",
         ],
@@ -388,8 +468,11 @@ test("deadline immediately after second pitch release leaves the gauge usable", 
     }
     sim.locals[ARMED] = 1;
     sim.updateAt(100);
+    observe(100, 2305);
+    observe(100.25, 2305);
+    observe(100.5, 2305);
     // Measure a 16 ft/s descent from the probe altitude.
-    for (let t = 100; t <= 110; t++) observe(t, 2305 - 16 * (t - 100));
+    for (let t = 101.5; t <= 110.5; t++) observe(t, 2305 - 16 * (t - 100.5));
     assert.equal(sim.locals.A32NX_IS_READY, 0);
     observe(121, 665);
     assert.equal(sim.locals.A32NX_IS_READY, 1);

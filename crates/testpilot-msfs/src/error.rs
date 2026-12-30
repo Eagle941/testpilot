@@ -18,7 +18,7 @@ pub enum CallbackError {
         reason: &'static str,
     },
     /// Unknown input layout.
-    #[error("atmosphere callback: unsupported record stride {0}, expected 308")]
+    #[error("atmosphere callback: unsupported record stride {0}, expected 308 or 320")]
     Stride(i32),
     /// Non-finite or non-positive input density.
     #[error("atmosphere callback: point {point} has invalid density {value} slugs/ft³")]

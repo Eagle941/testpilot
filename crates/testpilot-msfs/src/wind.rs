@@ -1,4 +1,4 @@
-//! Uniform wind injection through the MSFS 2020 atmosphere callback.
+//! Uniform wind injection through the legacy MSFS atmosphere callback.
 //!
 //! [`write_wind`] stores the latest replay command, converting north/east/down
 //! in m/s to east/up/north in ft/s. MSFS can request a batch of atmosphere
@@ -93,10 +93,11 @@ impl State {
         }
         // After a fault, valid batches still pass through their densities.
         // Wind stays calm until the module reloads.
-        if let Status::Ready(command) = self.status {
+        if let (Status::Ready(command), Ok(records)) = (self.status, batch.records) {
             batch.fill_wind(command);
             self.activity.batches += 1;
             self.activity.points = batch.winds.len();
+            self.activity.stride = records.stride;
             self.activity.output = command;
         } else {
             batch.fill_wind([0.0; 3]);
@@ -147,6 +148,8 @@ struct Activity {
     batches: u64,
     /// Size of the last valid batch.
     points: usize,
+    /// Byte spacing of the records in the last valid batch.
+    stride: usize,
     /// East/up/north in ft/s actually supplied to that batch.
     output: [f32; 3],
 }
@@ -181,6 +184,7 @@ impl Diagnostics {
             calls,
             batches,
             points,
+            stride,
             output,
         } = state.activity;
         let command = match state.status {
@@ -215,7 +219,7 @@ impl Diagnostics {
         let new_batches = batches - last.map_or(0, |previous| previous.batches);
         println!(
             "TESTPILOT: wind sim_time={:.3}s process_atmosphere_points_callback calls={calls} new_batches={new_batches} \
-             last_points={points} stride={RECORD_STRIDE} density[0]={:.7} slugs/ft^3 \
+             last_points={points} stride={stride} density[0]={:.7} slugs/ft^3 \
              E/U/N (ft/s) command={command:.3?} last_output={output:.3?}",
             now.as_secs_f64(),
             state.cached_density
@@ -291,29 +295,29 @@ unsafe extern "C" fn process_atmosphere_points_callback(
 
 // MSFS callback buffers
 
-/// Distance in bytes between the starts of consecutive atmosphere records.
-///
-/// MSFS supplies one buffer with one record per point. The observed stride
-/// is 308 bytes.
-/// For zero-based point `i`, air density starts at byte
-/// `i * RECORD_STRIDE + DENSITY_OFFSET` from the start of the buffer.
-///
-/// ```text
-/// Point index       0     1     2
-/// Record start      0   308   616
-/// Density start    92   400   708
-/// ```
-///
-/// The callback rejects a different stride before reading any records.
-/// A changed layout could put unrelated data at the expected density offset.
-const RECORD_STRIDE: usize = 308;
+/// MSFS 2020 SDK 0.24.6 `MSFS_Weather.h`: packed `FsAtmospherePoint` size.
+const MSFS2020_RECORD_STRIDE: usize = 308;
+
+/// Observed in MSFS 2024 1.9.37.0. A captured record and independent ambient
+/// SimVar readings verified the existing density, temperature and pressure
+/// offsets (92, 96, 108). The extra bytes are opaque; do not infer other fields.
+const MSFS2024_RECORD_STRIDE: usize = 320;
 
 /// Byte offset within each record of the potentially unaligned `f32` air
-/// density, in slugs per cubic foot.
+/// density, in slugs per cubic foot, shared by the two verified layouts.
+/// Point `i` starts at `i * stride`; using 308 for a 320-byte batch would
+/// read the wrong field in every point after the first.
 const DENSITY_OFFSET: usize = 92;
 
-/// A byte array can start at any address, even when the density is unaligned.
-type Record = [u8; RECORD_STRIDE];
+/// A validated nonempty input span, containing a whole number of records.
+/// Byte slices allow unaligned input; the stride must be one of the verified sizes.
+#[derive(Clone, Copy)]
+struct Records<'a> {
+    /// All record bytes for this batch; no input memory is modified.
+    bytes: &'a [u8],
+    /// Distance between consecutive record starts, in bytes.
+    stride: usize,
+}
 
 /// Check the outputs first. If they are safe, pass even an input error to
 /// [`State::fill_batch`] so it can initialise every output slot.
@@ -338,7 +342,10 @@ unsafe fn process_buffers(
     let input = validate_input(count, records.addr(), stride);
     state.fill_batch(Batch {
         // SAFETY: only borrow initialised records after checking their layout and span.
-        records: input.map(|()| unsafe { slice::from_raw_parts(records.cast(), count) }),
+        records: input.map(|length| Records {
+            bytes: unsafe { slice::from_raw_parts(records, length) },
+            stride: stride as usize,
+        }),
         // SAFETY: both output spans are aligned, writable and disjoint from
         // each other and the input. All borrows end before returning to MSFS.
         winds: unsafe { slice::from_raw_parts_mut(wind.cast(), count) },
@@ -351,7 +358,7 @@ unsafe fn process_buffers(
 /// each slot without assuming it already contains a value.
 struct Batch<'a> {
     /// Keep an input error so the caller can still initialise both outputs.
-    records: Result<&'a [Record], CallbackError>,
+    records: Result<Records<'a>, CallbackError>,
     /// One east/up/north vector per point.
     winds: &'a mut [MaybeUninit<[f32; 3]>],
     /// One air density per point.
@@ -361,7 +368,11 @@ struct Batch<'a> {
 impl Batch<'_> {
     /// Copy each density once and return the first only if every point was valid.
     fn copy_densities(&mut self) -> Result<f32, CallbackError> {
-        let points = self.records?.iter().zip(self.densities.iter_mut());
+        let records = self.records?;
+        let points = records
+            .bytes
+            .chunks_exact(records.stride)
+            .zip(self.densities.iter_mut());
         let mut first = EMERGENCY_DENSITY;
         for (point, (record, output)) in points.enumerate() {
             // Copy the four bytes directly because the record may be unaligned.
@@ -416,7 +427,7 @@ fn validate_outputs(
         // of the known and supplied strides to cover both possible layouts.
         // On overflow, saturate at the highest address so the range cannot
         // wrap around and hide an overlap.
-        let extent = count.saturating_mul(stride.max(RECORD_STRIDE as i32) as usize);
+        let extent = count.saturating_mul(stride.max(MSFS2020_RECORD_STRIDE as i32) as usize);
         let input = records..records.saturating_add(extent);
         ensure_no_overlap(&input, &wind, "input/wind")?;
         ensure_no_overlap(&input, &density, "input/density")?;
@@ -424,14 +435,19 @@ fn validate_outputs(
     Ok(count)
 }
 
-/// We verified the density offset only for 308-byte records. A different
-/// stride could put unrelated data at that offset, so reject it before reading.
-fn validate_input(count: usize, records: usize, stride: i32) -> Result<(), CallbackError> {
-    if stride != RECORD_STRIDE as i32 {
-        return Err(CallbackError::Stride(stride));
-    }
-    checked_byte_range::<Record>(records, count, "input")?;
-    Ok(())
+/// Validate the entire input span using only known layouts, returning its byte length.
+/// A different stride could move density, so reject it before reading any records.
+fn validate_input(count: usize, records: usize, stride: i32) -> Result<usize, CallbackError> {
+    let range = match usize::try_from(stride) {
+        Ok(MSFS2020_RECORD_STRIDE) => {
+            checked_byte_range::<[u8; MSFS2020_RECORD_STRIDE]>(records, count, "input")?
+        }
+        Ok(MSFS2024_RECORD_STRIDE) => {
+            checked_byte_range::<[u8; MSFS2024_RECORD_STRIDE]>(records, count, "input")?
+        }
+        _ => return Err(CallbackError::Stride(stride)),
+    };
+    Ok(range.len())
 }
 
 /// Compute the byte range for `count` elements of `T` without dereferencing
@@ -513,8 +529,12 @@ mod tests {
     use std::ptr::{null, null_mut};
 
     fn records(densities: &[f32]) -> Vec<u8> {
-        let mut bytes = vec![0xa5; densities.len() * RECORD_STRIDE];
-        for (record, density) in bytes.chunks_exact_mut(RECORD_STRIDE).zip(densities) {
+        records_with_stride(densities, MSFS2020_RECORD_STRIDE)
+    }
+
+    fn records_with_stride(densities: &[f32], stride: usize) -> Vec<u8> {
+        let mut bytes = vec![0xa5; densities.len() * stride];
+        for (record, density) in bytes.chunks_exact_mut(stride).zip(densities) {
             record[92..96].copy_from_slice(&density.to_ne_bytes());
             for (offset, value) in [
                 (196, 1.25_f32),
@@ -531,7 +551,16 @@ mod tests {
     }
 
     fn apply(state: &mut State, input: &[u8], stride: i32) -> (Vec<[f32; 3]>, Vec<f32>) {
-        let count = input.len() / RECORD_STRIDE;
+        let count = input.len() / MSFS2020_RECORD_STRIDE;
+        apply_counted(state, input, count, stride)
+    }
+
+    fn apply_counted(
+        state: &mut State,
+        input: &[u8],
+        count: usize,
+        stride: i32,
+    ) -> (Vec<[f32; 3]>, Vec<f32>) {
         let mut winds = vec![[f32::NAN; 3]; count];
         let mut densities = vec![f32::NAN; count];
         // SAFETY: count covers full records only, with independent outputs.
@@ -564,7 +593,7 @@ mod tests {
                 process_atmosphere_points_callback(
                     1,
                     input.as_ptr(),
-                    RECORD_STRIDE as i32,
+                    MSFS2020_RECORD_STRIDE as i32,
                     wind.as_mut_ptr(),
                     &mut density,
                 );
@@ -704,6 +733,37 @@ mod tests {
         use super::*;
 
         #[test]
+        fn extended_records_preserve_density_and_latch_failures_for_the_whole_batch() {
+            let mut state = State::default();
+            let input = records_with_stride(&[0.002, 0.0015, 0.001], 320);
+            assert_eq!(
+                apply_counted(&mut state, &input, 3, 320),
+                (vec![[0.0; 3]; 3], vec![0.002, 0.0015, 0.001])
+            );
+            assert_eq!(state.status, Status::Ready([0.0; 3]));
+            assert_eq!(state.activity.stride, 320);
+            assert_eq!(state.activity.points, 3);
+
+            state.status = Status::Ready([8.0, -4.0, 2.0]);
+            let bad = records_with_stride(&[0.001, f32::NAN, 0.0012], 320);
+            assert_eq!(
+                apply_counted(&mut state, &bad, 3, 320),
+                (vec![[0.0; 3]; 3], vec![0.002; 3])
+            );
+            assert!(
+                matches!(state.fault(), Some(CallbackError::Density { point: 1, value }) if value.is_nan())
+            );
+            assert_eq!(
+                apply_counted(&mut state, &input, 3, 320),
+                (vec![[0.0; 3]; 3], vec![0.002, 0.0015, 0.001])
+            );
+            assert!(
+                matches!(state.fault(), Some(CallbackError::Density { point: 1, value }) if value.is_nan())
+            );
+            assert_eq!(state.activity.batches, 1);
+        }
+
+        #[test]
         fn two_points_share_the_wind_and_only_a_complete_batch_updates_the_cache() {
             let mut state = State {
                 status: Status::Ready([8.0, -4.0, 2.0]),
@@ -769,44 +829,48 @@ mod tests {
 
         #[test]
         fn writes_every_point_preserves_density_bits_and_does_not_touch_guards_or_input() {
-            let input = records(&[0.002, 0.001_234_567, 0.0024]);
-            let mut shifted = vec![0xff];
-            shifted.extend_from_slice(&input);
-            let mut winds = [999.0; 11];
-            let mut densities = [999.0; 5];
-            let mut state = State {
-                status: Status::Ready([-8.5, 0.0, 16.25]),
-                ..State::default()
-            };
-            // SAFETY: the shifted input and guarded outputs each fit three points.
-            unsafe {
-                process_buffers(
-                    &mut state,
-                    3,
-                    shifted.as_ptr().add(1),
-                    308,
-                    winds.as_mut_ptr().add(1),
-                    densities.as_mut_ptr().add(1),
+            for stride in [308, 320] {
+                let input = records_with_stride(&[0.002, 0.001_234_567, 0.0024], stride);
+                let mut shifted = vec![0xff];
+                shifted.extend_from_slice(&input);
+                let mut winds = [999.0; 11];
+                let mut densities = [999.0; 5];
+                let mut state = State {
+                    status: Status::Ready([-8.5, 0.0, 16.25]),
+                    ..State::default()
+                };
+                // SAFETY: the shifted input and guarded outputs each fit three points.
+                unsafe {
+                    process_buffers(
+                        &mut state,
+                        3,
+                        shifted.as_ptr().add(1),
+                        stride as i32,
+                        winds.as_mut_ptr().add(1),
+                        densities.as_mut_ptr().add(1),
+                    );
+                }
+                assert_eq!(&winds[1..10], &[-8.5, 0.0, 16.25].repeat(3));
+                for (actual, expected) in
+                    densities[1..4]
+                        .iter()
+                        .zip([0.002_f32, 0.001_234_567, 0.0024])
+                {
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                }
+                assert_eq!(
+                    [winds[0], winds[10], densities[0], densities[4]],
+                    [999.0; 4]
                 );
+                assert_eq!(&shifted[1..], input);
+                assert_eq!(state.status, Status::Ready([-8.5, 0.0, 16.25]));
+                assert_eq!(state.activity.stride, stride);
             }
-            assert_eq!(&winds[1..10], &[-8.5, 0.0, 16.25].repeat(3));
-            for (actual, expected) in densities[1..4]
-                .iter()
-                .zip([0.002_f32, 0.001_234_567, 0.0024])
-            {
-                assert_eq!(actual.to_bits(), expected.to_bits());
-            }
-            assert_eq!(
-                [winds[0], winds[10], densities[0], densities[4]],
-                [999.0; 4]
-            );
-            assert_eq!(&shifted[1..], input);
-            assert_eq!(state.status, Status::Ready([-8.5, 0.0, 16.25]));
         }
 
         #[test]
         fn rejects_unknown_layouts_and_invalid_values_without_clamping() {
-            for stride in [-1, 0, 307, 309] {
+            for stride in [-1, 0, 307, 309, 319, 321] {
                 let mut state = State::default();
                 let (winds, densities) = apply(&mut state, &records(&[0.002]), stride);
                 assert_eq!(winds, [[0.0; 3]]);
@@ -893,6 +957,9 @@ mod tests {
                 (4, 84, -1),
                 (84, 80, 307),
                 (84, 81, 312),
+                (84, 81, 320),
+                (84, 83, 320),
+                (81, 84, 320),
             ] {
                 let mut storage = [73.0_f32; 88];
                 let base = storage.as_mut_ptr();
@@ -922,24 +989,26 @@ mod tests {
 
         #[test]
         fn initialises_fresh_outputs_on_success_and_emergency_fill() {
-            for (value, expected) in [(0.0017, 0.0017), (f32::NAN, EMERGENCY_DENSITY)] {
-                let input = records(&[value]);
-                let mut wind = MaybeUninit::<[f32; 3]>::uninit();
-                let mut density = MaybeUninit::<f32>::uninit();
-                let mut state = State::default();
-                // SAFETY: full record and disjoint writable outputs. Both paths
-                // initialise all output elements before returning.
-                unsafe {
-                    process_buffers(
-                        &mut state,
-                        1,
-                        input.as_ptr(),
-                        308,
-                        wind.as_mut_ptr().cast(),
-                        density.as_mut_ptr(),
-                    );
-                    assert_eq!(wind.assume_init(), [0.0; 3]);
-                    assert_eq!(density.assume_init(), expected);
+            for stride in [308, 320] {
+                for (value, expected) in [(0.0017, 0.0017), (f32::NAN, EMERGENCY_DENSITY)] {
+                    let input = records_with_stride(&[value], stride);
+                    let mut wind = MaybeUninit::<[f32; 3]>::uninit();
+                    let mut density = MaybeUninit::<f32>::uninit();
+                    let mut state = State::default();
+                    // SAFETY: full record and disjoint writable outputs. Both paths
+                    // initialise all output elements before returning.
+                    unsafe {
+                        process_buffers(
+                            &mut state,
+                            1,
+                            input.as_ptr(),
+                            stride as i32,
+                            wind.as_mut_ptr().cast(),
+                            density.as_mut_ptr(),
+                        );
+                        assert_eq!(wind.assume_init(), [0.0; 3]);
+                        assert_eq!(density.assume_init(), expected);
+                    }
                 }
             }
         }

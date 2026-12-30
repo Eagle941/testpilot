@@ -109,8 +109,15 @@ mod tests {
                     )
                     .unwrap_err()
                 } else {
-                    crate::airspeed::A32nxAirspeed::prepare(0.0, value, Duration::ZERO, false)
-                        .unwrap_err()
+                    crate::airspeed::A32nxAirspeed::prepare(
+                        &mut simulator,
+                        0.0,
+                        None,
+                        value,
+                        Duration::ZERO,
+                        false,
+                    )
+                    .unwrap_err()
                 };
                 assert!(
                     matches!(error, InitialisationError::InvalidFlightConditionTarget { field: actual, .. } if actual == field)

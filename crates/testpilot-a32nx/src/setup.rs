@@ -219,11 +219,11 @@ impl Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::airspeed::CALIBRATED_AIRSPEED;
+    use crate::air_data::{AIRSPEED_MACH, CALIBRATED_AIRSPEED, TRUE_AIRSPEED};
     use crate::altitude::{PLANE_ALTITUDE, PRESSURE_ALTITUDE};
     use crate::flaps::MOVEMENT_VARIABLES;
     use crate::flight_path::{STICK_EVENTS, VERTICAL_SPEED};
-    use crate::landing_gear::{AIRSPEED_MACH, GEAR_VARIABLES};
+    use crate::landing_gear::GEAR_VARIABLES;
     use crate::orientation::{BANK, PITCH, PITCH_RATE, ROLL_RATE};
     use crate::overrides::AIRCRAFT_READY;
     use crate::testing::*;
@@ -254,7 +254,7 @@ mod tests {
                 setup.update(&mut sim, Duration::ZERO).unwrap(),
                 Progress::Waiting
             );
-            assert!(!sim.writes_to(CALIBRATED_AIRSPEED));
+            assert!(!sim.writes_to(TRUE_AIRSPEED));
             if start_flight {
                 assert_eq!(
                     setup.update(&mut sim, duration(1.0)).unwrap(),
@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn mixed_setup_preserves_write_order_and_stops_seeding_at_release() {
         let mut sim = flight_simulator();
-        sim.set_reads(CALIBRATED_AIRSPEED, [200.0; 2]);
+        sim.set_reads(CALIBRATED_AIRSPEED, [200.0; 4]);
         let mut setup = Setup::new(
             InitialisationConfig {
                 ths: Some(1.0),
@@ -318,10 +318,15 @@ mod tests {
                 "K:GEAR_DOWN",
                 THROTTLE_EVENTS[0],
                 THROTTLE_EVENTS[1],
-                CALIBRATED_AIRSPEED,
-                AIRCRAFT_READY
+                TRUE_AIRSPEED,
             ]
         );
+        for now in [0.1, 0.35] {
+            sim.clear_operations();
+            setup.update(&mut sim, duration(now)).unwrap();
+            assert_eq!(sim.writes_to(AIRCRAFT_READY), now == 0.35);
+        }
+        assert_eq!(last_write(&sim, AIRCRAFT_READY), 1.0);
         sim.clear_operations();
         assert_eq!(
             setup.update(&mut sim, duration(0.5)).unwrap(),
@@ -334,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn pitch_gear_and_speed_share_airborne_and_ias_observations() {
+    fn pitch_gear_and_speed_share_airborne_ias_and_mach_observations() {
         use crate::landing_gear::SIM_ON_GROUND;
         let mut sim = flight_simulator();
         let mut setup = Setup::new(
@@ -346,11 +351,11 @@ mod tests {
             },
             Duration::ZERO,
         );
-        sim.set_reads(CALIBRATED_AIRSPEED, [200.0; 2]);
-        for now in [Duration::ZERO, duration(0.5)] {
+        sim.set_reads(CALIBRATED_AIRSPEED, [200.0; 4]);
+        for now in [Duration::ZERO, duration(0.1), duration(0.35), duration(0.6)] {
             sim.clear_operations();
             setup.update(&mut sim, now).unwrap();
-            for name in [SIM_ON_GROUND, CALIBRATED_AIRSPEED] {
+            for name in [SIM_ON_GROUND, CALIBRATED_AIRSPEED, AIRSPEED_MACH] {
                 let reads = sim
                     .operations
                     .iter()
@@ -449,9 +454,9 @@ mod tests {
             let progress = aircraft
                 .update(&mut simulator, duration(100.0 + f64::from(tick) * 0.5))
                 .unwrap();
-            assert_eq!(simulator.writes_to(CALIBRATED_AIRSPEED), tick == 0);
+            assert_eq!(simulator.writes_to(TRUE_AIRSPEED), tick <= 2);
             assert_eq!(progress == Progress::Ready, tick == 20);
-            if tick >= 9 {
+            if tick >= 11 {
                 assert!(!aircraft.pending_fields().contains(&"calibrated_airspeed"));
             }
         }
@@ -508,7 +513,7 @@ mod tests {
                 .unwrap();
             if released {
                 for forbidden in [
-                    CALIBRATED_AIRSPEED,
+                    TRUE_AIRSPEED,
                     PLANE_ALTITUDE,
                     PITCH,
                     PITCH_RATE,
@@ -532,8 +537,8 @@ mod tests {
                 if simulator.writes_to(PLANE_ALTITUDE) {
                     geometric = last_write(&simulator, PLANE_ALTITUDE);
                 }
-                if simulator.writes_to(CALIBRATED_AIRSPEED) {
-                    speed = last_write(&simulator, CALIBRATED_AIRSPEED);
+                if simulator.writes_to(TRUE_AIRSPEED) {
+                    speed = last_write(&simulator, TRUE_AIRSPEED);
                 }
                 released = simulator.writes_to(AIRCRAFT_READY)
                     && last_write(&simulator, AIRCRAFT_READY) == 1.0;
@@ -661,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_speed_ramp_keeps_correcting_ias_until_computers_are_released() {
+    fn completed_speed_ramp_keeps_correcting_tas_until_computers_are_released() {
         let mut simulator = flight_simulator();
         let targets = InitialisationConfig {
             altitude: Some(Altitude::Pressure(31089.0)),
@@ -670,7 +675,7 @@ mod tests {
         };
         let mut aircraft = Setup::new(targets, duration(100.0));
         let mut speed = 287.0;
-        let mut last_ias_at = 100.0;
+        let mut last_tas_at = 100.0;
         let mut released_at = None;
         for tick in 0..=96 {
             let elapsed = f64::from(tick) * 0.5;
@@ -686,9 +691,9 @@ mod tests {
             simulator.set_reads(CALIBRATED_AIRSPEED, [speed]);
             simulator.clear_operations();
             aircraft.update(&mut simulator, duration(now)).unwrap();
-            if simulator.writes_to(CALIBRATED_AIRSPEED) {
-                speed = last_write(&simulator, CALIBRATED_AIRSPEED);
-                last_ias_at = now;
+            if simulator.writes_to(TRUE_AIRSPEED) {
+                speed = last_write(&simulator, TRUE_AIRSPEED);
+                last_tas_at = now;
             }
             for event in THROTTLE_EVENTS {
                 if simulator.writes_to(event) {
@@ -701,7 +706,7 @@ mod tests {
             );
             if simulator.writes_to(AIRCRAFT_READY) && last_write(&simulator, AIRCRAFT_READY) == 1.0
             {
-                assert!(now - last_ias_at <= 1.0);
+                assert!(now - last_tas_at <= 1.0);
                 released_at = Some(now);
                 break;
             }
@@ -716,7 +721,7 @@ mod tests {
             aircraft
                 .update(&mut simulator, duration(released_at + offset))
                 .unwrap();
-            assert!(!simulator.writes_to(CALIBRATED_AIRSPEED));
+            assert!(!simulator.writes_to(TRUE_AIRSPEED));
         }
     }
 
@@ -888,14 +893,14 @@ mod tests {
                 assert_eq!(pending.contains(&"landing_gear"), word != 0);
                 assert!(pending.contains(&"calibrated_airspeed"));
                 if target == 200.0 {
-                    assert_eq!(simulator.writes_to(CALIBRATED_AIRSPEED), now == 100.0);
+                    assert_eq!(simulator.writes_to(TRUE_AIRSPEED), now <= 101.0);
                 }
-                if simulator.writes_to(CALIBRATED_AIRSPEED) {
-                    let demand = last_write(&simulator, CALIBRATED_AIRSPEED);
-                    assert_eq!(demand, if now == 104.0 { 205.0 } else { 200.0 });
+                if simulator.writes_to(TRUE_AIRSPEED) {
+                    let demand = last_write(&simulator, TRUE_AIRSPEED);
+                    assert!((demand - if now == 104.0 { 205.0 } else { 200.0 }).abs() < 1e-9);
                 }
             }
-            assert_eq!(simulator.writes_to(CALIBRATED_AIRSPEED), target > 200.0);
+            assert_eq!(simulator.writes_to(TRUE_AIRSPEED), target > 200.0);
         }
     }
 
@@ -948,7 +953,7 @@ mod tests {
             };
             let mut aircraft = Setup::new(targets, duration(100.0));
             for tick in 0..=16 {
-                let disturbed = (1..10).contains(&tick);
+                let disturbed = (3..10).contains(&tick);
                 let error = if disturbed { altitude_error } else { 0.0 };
                 simulator.set_reads(PRESSURE_ALTITUDE, [31089.0 - error]);
                 simulator.set_reads(PLANE_ALTITUDE, [31589.0 - error]);
@@ -970,7 +975,7 @@ mod tests {
 
                 assert_eq!(progress == Progress::Ready, tick == 16);
                 let pending = aircraft.pending_fields();
-                if tick >= 9 {
+                if tick >= 11 {
                     assert!(!pending.contains(&"calibrated_airspeed"));
                 }
                 assert_eq!(

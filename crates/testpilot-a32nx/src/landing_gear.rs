@@ -5,6 +5,7 @@
 //! common landing_gear and shared/arinc429 implementations.
 
 use crate::InitialisationError;
+use crate::air_data::Speeds;
 use testpilot_config::LandingGear;
 use testpilot_core::Simulator;
 
@@ -25,9 +26,6 @@ pub fn read_on_ground(simulator: &mut dyn Simulator) -> Result<bool, Initialisat
         }),
     }
 }
-
-/// SDK Mach readback for the published A32NX gear operating limits.
-pub const AIRSPEED_MACH: &str = "A:AIRSPEED MACH";
 
 /// Packed discrete word 1 from each computer, including gear and door locks.
 pub const GEAR_VARIABLES: [&str; 2] = [
@@ -91,47 +89,36 @@ impl A32nxLandingGear {
         })
     }
 
-    /// Share the measured IAS with the speed controller. Pitch stabilisation may
+    /// Share IAS and Mach with the speed controller. Pitch stabilisation may
     /// already have checked that the aircraft is airborne this update.
     pub fn observe(
         &mut self,
         simulator: &mut dyn Simulator,
         airborne_checked: bool,
-    ) -> Result<f64, InitialisationError> {
+    ) -> Result<Speeds, InitialisationError> {
         let on_ground =
             self.target == LandingGear::Up && !airborne_checked && read_on_ground(simulator)?;
-        let observed = crate::airspeed::read_calibrated(simulator)?;
-        let mach = read_simvar(simulator, AIRSPEED_MACH, "mach")?;
-        self.permission = self.permission_for(on_ground, observed, mach)?;
-        Ok(observed)
+        let speeds = Speeds::read(simulator)?;
+        self.permission = self.permission_for(on_ground, &speeds);
+        Ok(speeds)
     }
 
     /// Select the absolute gear event using observed knots and Mach.
-    fn permission_for(
-        &self,
-        on_ground: bool,
-        airspeed: f64,
-        mach: f64,
-    ) -> Result<Permission, InitialisationError> {
-        if mach < 0.0 {
-            return Err(InitialisationError::InvalidReadback {
-                variable: AIRSPEED_MACH,
-                value: mach,
-                reason: "gear operating speed must be non-negative",
-            });
-        }
+    fn permission_for(&self, on_ground: bool, speeds: &Speeds) -> Permission {
         // Published A32NX VLO: retraction 220 kt/M0.54, extension 250 kt/M0.60.
         let (maximum_airspeed, maximum_mach) = match self.target {
             LandingGear::Up => (220.0, 0.54),
             LandingGear::Down => (250.0, 0.60),
         };
-        Ok(if on_ground {
+        if on_ground {
             Permission::Grounded
-        } else if (0.0..=maximum_airspeed).contains(&airspeed) && mach <= maximum_mach {
+        } else if (0.0..=maximum_airspeed).contains(&speeds.indicated)
+            && speeds.mach <= maximum_mach
+        {
             Permission::Allowed
         } else {
             Permission::AwaitingSpeed
-        })
+        }
     }
 
     /// Submits the prepared absolute landing gear event.
@@ -209,7 +196,7 @@ fn locks_ready(word: u32, target: LandingGear) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::airspeed::CALIBRATED_AIRSPEED;
+    use crate::air_data::{AIRSPEED_MACH, CALIBRATED_AIRSPEED};
     use crate::testing::*;
 
     #[test]
