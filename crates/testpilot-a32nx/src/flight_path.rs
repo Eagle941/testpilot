@@ -34,6 +34,12 @@ const MAX_STICK: f64 = 0.2;
 const STICK_RATE: f64 = 0.2;
 /// Centre the flight path before reaching the wider altitude acceptance boundary.
 const ALTITUDE_CONTROL_BAND: f64 = 5.0;
+/// Smooth the derivative of the VS indication over half a simulator second.
+const VS_FILTER_SECONDS: f64 = 0.5;
+/// Lead the lagging VS indication through the pull-up and subsequent level-off.
+const VS_LEAD_SECONDS: f64 = 1.5;
+/// Normalised pitch demand per ft/min of predicted vertical-speed error.
+const LEVEL_STICK_GAIN: f64 = 0.00016;
 
 /// Vertical component of the aircraft velocity in feet per minute, positive climb.
 pub fn read_vertical_speed(simulator: &mut dyn Simulator) -> Result<f64, InitialisationError> {
@@ -174,6 +180,70 @@ pub struct FlightSample<'a> {
     pub altitude: Option<AltitudeSample>,
 }
 
+/// Vertical speeds in ft/min. Only a fixed altitude uses predictive control.
+#[derive(Debug)]
+struct VerticalGuidance {
+    /// Actual indication, also used for readiness.
+    observed: f64,
+    /// Vertical speed requested by the altitude controller.
+    demanded: f64,
+    /// Filtered change of indication in (ft/min)/s during level capture.
+    acceleration: Option<f64>,
+}
+
+impl VerticalGuidance {
+    /// Only level capture needs to anticipate a reversal of vertical speed.
+    fn level(
+        observed: f64,
+        demanded: f64,
+        previous: Option<&A32nxFlightPath>,
+        now: Duration,
+    ) -> Self {
+        let Some((last, elapsed)) =
+            previous.and_then(|path| path.speeds.as_ref().map(|s| (s, now - path.time)))
+        else {
+            return Self {
+                observed,
+                demanded,
+                acceleration: Some(0.0),
+            };
+        };
+        if elapsed.is_zero() {
+            // Check readiness against the fresh readback independently. Keep
+            // the last timed sample as the baseline for the next derivative.
+            return Self { ..*last };
+        }
+        let seconds = elapsed.as_secs_f64();
+        let weight = -(-seconds / VS_FILTER_SECONDS).exp_m1();
+        let prior = last.acceleration.unwrap_or_default();
+        let change = (observed - last.observed) / seconds;
+        // Limit the derivative contribution to one full automatic deflection.
+        // A single indication step must not wind up the filter for seconds.
+        let limit = MAX_STICK / (LEVEL_STICK_GAIN * VS_LEAD_SECONDS);
+        Self {
+            observed,
+            demanded,
+            acceleration: Some((prior + (change - prior) * weight).clamp(-limit, limit)),
+        }
+    }
+
+    /// Prediction affects stick demand only. Keep observed speed for verification.
+    fn predicted(&self) -> f64 {
+        self.observed + VS_LEAD_SECONDS * self.acceleration.unwrap_or_default()
+    }
+
+    /// Use the smaller centring corrections when both current and predicted
+    /// VS are nearly level, so small altitude offsets allow neutral stick.
+    fn correction(&self) -> f64 {
+        let predicted = self.predicted();
+        if self.acceleration.is_some() && self.observed.abs().max(predicted.abs()) > VS_TOLERANCE {
+            (self.demanded - predicted) * LEVEL_STICK_GAIN
+        } else {
+            (self.demanded - self.observed) * 0.00008
+        }
+    }
+}
+
 /// Longitudinal feedback before rate damping and stick limits.
 struct Guidance {
     /// Normalised pitch correction.
@@ -182,14 +252,14 @@ struct Guidance {
     ready: bool,
     /// Keep correcting altitude within the outer acceptance band.
     needs_capture: bool,
-    /// Observed and commanded vertical speeds for diagnostics.
-    speeds: Option<(f64, f64)>,
+    /// Vertical guidance is absent in pitch mode.
+    speeds: Option<VerticalGuidance>,
 }
 
 impl FlightSample<'_> {
     /// Follow a fixed altitude at zero vertical speed or a time-based line
     /// from the first natural observation during climb and descent.
-    fn guidance(&self, reference: Option<(f64, Duration)>, now: Duration) -> Guidance {
+    fn guidance(&self, previous: Option<&A32nxFlightPath>, now: Duration) -> Guidance {
         match self.feedback {
             Feedback::Pitch => Guidance {
                 correction: 0.025 * (self.pitch.target - self.pitch.observed),
@@ -202,18 +272,30 @@ impl FlightSample<'_> {
                     let goal = if target == 0.0 {
                         altitude.target
                     } else {
-                        let (height, start) = reference.unwrap_or((altitude.observed, now));
+                        let (height, start) = previous
+                            .and_then(|p| p.reference)
+                            .unwrap_or((altitude.observed, now));
                         height + target * (now - start).as_secs_f64() / 60.0
                     };
                     goal - altitude.observed
                 });
                 let demanded = target + (path_error * 6.0).clamp(-500.0, 500.0);
+                let speeds = if target == 0.0 && self.altitude.is_some() {
+                    VerticalGuidance::level(observed, demanded, previous, now)
+                } else {
+                    VerticalGuidance {
+                        observed,
+                        demanded,
+                        acceleration: None,
+                    }
+                };
+                let ready = (observed - target).abs() <= VS_TOLERANCE
+                    && path_error.abs() <= ALTITUDE_TOLERANCE;
                 Guidance {
-                    correction: (demanded - observed) * 0.00008,
-                    ready: (observed - target).abs() <= VS_TOLERANCE
-                        && path_error.abs() <= ALTITUDE_TOLERANCE,
+                    correction: speeds.correction(),
+                    ready,
                     needs_capture: path_error.abs() > ALTITUDE_CONTROL_BAND,
-                    speeds: Some((observed, demanded)),
+                    speeds: Some(speeds),
                 }
             }
         }
@@ -241,6 +323,8 @@ pub struct A32nxFlightPath {
     stable_since: Option<Duration>,
     /// Initial natural-flight altitude in feet and its simulator timestamp.
     reference: Option<(f64, Duration)>,
+    /// Last vertical-speed observation and level-capture filter state.
+    speeds: Option<VerticalGuidance>,
     /// Latest altitude in feet in the configured reference.
     altitude: Option<f64>,
     /// Target altitude was crossed on this update in the demanded direction.
@@ -290,12 +374,12 @@ impl A32nxFlightPath {
         let elapsed = previous.map_or(Duration::ZERO, |p| now - p.time);
         let altitude = sample.altitude.as_ref().map(|a| a.observed);
         let reference = match sample.feedback {
-            Feedback::Pitch => None,
-            Feedback::VerticalSpeed { .. } => previous
+            Feedback::VerticalSpeed { target, .. } if target != 0.0 => previous
                 .and_then(|p| p.reference)
                 .or_else(|| altitude.map(|height| (height, now))),
+            _ => None,
         };
-        let guidance = sample.guidance(reference, now);
+        let guidance = sample.guidance(previous, now);
         let bank_error =
             (sample.bank.target - sample.bank.observed + 180.0).rem_euclid(360.0) - 180.0;
         let near_path = guidance.ready && bank_error.abs() <= ANGLE_TOLERANCE;
@@ -324,17 +408,18 @@ impl A32nxFlightPath {
             time: now,
             stable_since,
             reference,
+            speeds: guidance.speeds,
             altitude,
             crossed_altitude,
         };
         if previous.is_none_or(|previous| now.as_secs() != previous.time.as_secs()) {
-            next.log_step(&sample, &guidance);
+            next.log_step(&sample);
         }
         next
     }
 
     /// Report the active control law and the resulting normalised stick demand.
-    fn log_step(&self, sample: &FlightSample<'_>, guidance: &Guidance) {
+    fn log_step(&self, sample: &FlightSample<'_>) {
         let Self {
             time: now,
             altitude,
@@ -346,9 +431,13 @@ impl A32nxFlightPath {
         let pitch = sample.pitch;
         let pitch_rate = sample.pitch.rate;
         let bank = sample.bank.observed;
-        if let Some((observed, demanded)) = guidance.speeds {
+        if let Some(speeds) = &self.speeds {
+            let VerticalGuidance {
+                observed, demanded, ..
+            } = speeds;
+            let predicted = speeds.predicted();
             println!(
-                "TESTPILOT: flight path t={:.6} s altitude={altitude:?} ft vertical_speed={observed:+.1} ft/min demanded_vs={demanded:+.1} ft/min pitch={:.3} deg pitch_rate={pitch_rate:+.3} deg/s bank={bank:.3} deg sticks=({:+.4},{:+.4}) trim={trim:+.3} deg trim_rate={trim_rate:?} deg/s",
+                "TESTPILOT: flight path t={:.6} s altitude={altitude:?} ft vertical_speed={observed:+.1} ft/min demanded_vs={demanded:+.1} ft/min predicted_vs={predicted:+.1} ft/min pitch={:.3} deg pitch_rate={pitch_rate:+.3} deg/s bank={bank:.3} deg sticks=({:+.4},{:+.4}) trim={trim:+.3} deg trim_rate={trim_rate:?} deg/s",
                 now.as_secs_f64(),
                 pitch.observed,
                 sticks[0],
@@ -364,6 +453,14 @@ impl A32nxFlightPath {
                 sticks[1],
             );
         }
+    }
+
+    /// Excess climb in ft/min for thrust compensation during level capture.
+    pub fn excess_climb(&self) -> Option<f64> {
+        let speeds = self.speeds.as_ref()?;
+        speeds
+            .acceleration
+            .map(|_| speeds.observed - speeds.demanded)
     }
 
     /// Convert normalised deflections to the verified A32NX axis event range.
@@ -423,6 +520,81 @@ mod tests {
     use crate::{Setup, testing::*};
     use testpilot_config::InitialisationConfig;
     use testpilot_core::{Aircraft, Progress};
+
+    #[test]
+    fn level_prediction_damps_recovery_using_only_elapsed_simulator_time() {
+        let mut simulator = flight_simulator();
+        let pitch = Orientation::pitch(&mut simulator, 0.0).unwrap();
+        let bank = Orientation::bank(&mut simulator, 0.0).unwrap();
+        let step = |now, observed, previous: Option<&A32nxFlightPath>| {
+            A32nxFlightPath::advance(
+                FlightSample {
+                    pitch: &pitch,
+                    bank: &bank,
+                    trim: 0.0,
+                    feedback: Feedback::VerticalSpeed {
+                        target: 0.0,
+                        observed,
+                    },
+                    altitude: Some(AltitudeSample {
+                        target: 16050.0,
+                        observed: 16050.0,
+                        direction: 0.0,
+                    }),
+                },
+                duration(now),
+                previous,
+            )
+        };
+        // Same 200 (ft/min)/s pull-up, split into irregular callbacks.
+        let first = step(0.0, -400.0, None);
+        let split = step(0.15, -370.0, Some(&first));
+        let paused = step(0.15, 1000.0, Some(&split));
+        let next = step(1.0, -200.0, Some(&paused));
+        let single = step(1.0, -200.0, Some(&first));
+        let prediction = |path: &A32nxFlightPath| path.speeds.as_ref().unwrap().predicted();
+        assert_eq!(prediction(&first), -400.0);
+        assert_eq!(prediction(&paused), prediction(&split));
+        assert!((prediction(&next) - prediction(&single)).abs() < 1e-9);
+        assert!((prediction(&next) - (-200.0 + 300.0 * (1.0 - (-2.0_f64).exp()))).abs() < 1e-9);
+        // Start easing over while still descending. Thrust uses the measured sink.
+        assert!(next.sticks[0] < 0.0);
+        assert_eq!(next.excess_climb(), Some(-200.0));
+        assert!(next.stable_since.is_none());
+        let fresh = step(2.0, -200.0, None);
+        assert_eq!(prediction(&fresh), -200.0);
+    }
+
+    #[test]
+    fn only_a_fixed_altitude_couples_vertical_guidance_to_thrust() {
+        let mut simulator = flight_simulator();
+        let pitch = Orientation::pitch(&mut simulator, 0.0).unwrap();
+        let bank = Orientation::bank(&mut simulator, 0.0).unwrap();
+        for (target, altitude, expected) in [
+            (0.0, Some(15950.0), Some(-900.0)),
+            (0.0, Some(16150.0), Some(100.0)),
+            (0.0, None, None),
+            (-500.0, Some(15950.0), None),
+            (500.0, Some(15950.0), None),
+        ] {
+            let sample = FlightSample {
+                pitch: &pitch,
+                bank: &bank,
+                trim: 0.0,
+                feedback: Feedback::VerticalSpeed {
+                    target,
+                    observed: -400.0,
+                },
+                altitude: altitude.map(|observed| AltitudeSample {
+                    target: 16050.0,
+                    observed,
+                    direction: 0.0,
+                }),
+            };
+            let path = A32nxFlightPath::advance(sample, Duration::ZERO, None);
+            assert_eq!(path.excess_climb(), expected);
+        }
+    }
 
     #[test]
     fn sidestick_signs_and_slew_use_irregular_simulator_time() {

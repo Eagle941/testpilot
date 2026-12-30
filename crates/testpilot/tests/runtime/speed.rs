@@ -448,6 +448,155 @@ fn failed_ready_writes_retain_errors_and_retry_before_accepting_another_arm() {
 }
 
 #[test]
+fn level_capture_recovers_from_sink_and_engine_lag_before_playback() {
+    // Before tuning, the first case took 52.08 s and lost 184 ft and 8.55 kt.
+    for (delay, lag, sensitivity) in [
+        (2.5, 1.5, 0.00032),
+        (1.5, 2.0, 0.00028),
+        (2.0, 1.0, 0.00036),
+    ] {
+        let (elapsed, deviation) = simulate_level_capture(delay, lag, sensitivity);
+        assert!(elapsed <= 30.0, "capture took {elapsed:.3} s");
+        assert!(deviation <= 5.0, "IAS deviated by {deviation:.2} kt");
+    }
+}
+
+#[test]
+fn level_capture_still_settles_before_timeout_with_extreme_thrust_responses() {
+    // Stress the damping well outside the response estimated from the log.
+    for (delay, sensitivity) in [(2.5, 0.00018), (2.5, 0.00050), (3.0, 0.00050)] {
+        let (elapsed, _) = simulate_level_capture(delay, 1.5, sensitivity);
+        assert!(elapsed < 60.0);
+    }
+}
+
+/// Approximate the 142 kt, 16,050 ft MSFS 2024 release with a delayed engine
+/// response (seconds, seconds, kt/s per axis unit). Return time to playback
+/// and peak IAS error after the setter transient. Requires in-sim validation.
+fn simulate_level_capture(delay: f64, lag: f64, sensitivity: f64) -> (f64, f64) {
+    let (fixture, mut runtime, simulator) =
+        flight_runtime("pressure_altitude = 16050.0\ncalibrated_airspeed = 142.0\nroll = 0.9");
+    observations(&simulator, PRESSURE_ALTITUDE, [16050.0; 3]);
+    observations(&simulator, PLANE_ALTITUDE, [16050.0; 3]);
+    observations(&simulator, CALIBRATED_AIRSPEED, [142.0; 3]);
+    observations(&simulator, "A:AMBIENT PRESSURE", [547.982; 7]);
+    observations(&simulator, "A:AMBIENT TEMPERATURE", [-15.837; 7]);
+    observations(&simulator, AIRSPEED_MACH, [0.290506; 7]);
+    observations(&simulator, TRUE_AIRSPEED, [181.59; 7]);
+    runtime.pre_update().unwrap();
+    complete_speed_dwell(&mut runtime, &simulator);
+
+    let mut elapsed: f64 = 0.0;
+    let mut altitude = 16052.26;
+    let mut vs = -72.0;
+    let mut pitch = 0.0;
+    let mut rate = 0.0;
+    let mut trim = 0.0;
+    let mut stick = 0.0;
+    let mut speed = 142.0;
+    let mut lever = IDLE_AXIS;
+    let mut delayed = lever;
+    let mut engine = lever;
+    let mut queue = VecDeque::new();
+    let mut fixed_since = 0.0;
+    let mut loss = 0.0_f64;
+    let mut deviation = 0.0_f64;
+    let mut departed_idle = None;
+    for dt in [0.017, 0.016, 0.019, 0.015].into_iter().cycle() {
+        elapsed += dt;
+        assert!(
+            elapsed < 60.0,
+            "capture too slow with {delay} s delay and {lag} s lag"
+        );
+        while queue.front().is_some_and(|(time, _)| *time <= elapsed) {
+            delayed = queue.pop_front().unwrap().1;
+        }
+        engine += (delayed - engine) * (1.0 - (-dt / lag).exp());
+        let thrust = (sensitivity * (engine + 3200.0)).clamp(-1.65, 1.65);
+        // Initial nose-down disturbance, then stick-driven pitch rate and auto-trim.
+        let disturbance = if elapsed < 1.6 { 1.3 } else { 0.0 };
+        rate += (16.0 * stick - disturbance - rate) * (1.0 - (-dt / 0.4).exp());
+        pitch += rate * dt;
+        trim += (4.3 + 0.5 * (pitch - 6.5) - trim).clamp(-0.75, 0.75) * dt;
+        // Local linear fit around the logged equilibrium. The VS indication
+        // trails altitude movement by roughly one second during pull-up.
+        let acceleration =
+            120.0 * (pitch - 6.5 + 0.22 * (speed - 142.48)) - 0.31 * vs - 40.0 * rate;
+        vs += acceleration * dt;
+        let climb = vs + acceleration;
+        altitude += climb * dt / 60.0;
+        speed += (thrust - 0.00081 * climb) * dt;
+        // Simulate the observed IAS setter transient (103 kt at release).
+        let ias = speed - 39.0 * (-elapsed / 0.19).exp();
+        loss = loss.max(16050.0 - altitude);
+        if elapsed >= 1.0 {
+            deviation = deviation.max((142.0 - ias).abs());
+        }
+        for (name, value) in [
+            (PRESSURE_ALTITUDE, altitude),
+            (PLANE_ALTITUDE, altitude),
+            (VERTICAL_SPEED, vs),
+            (CALIBRATED_AIRSPEED, ias),
+            (PITCH, -pitch),
+            (PITCH_RATE, -rate),
+            (BANK, -0.9),
+            (ROLL_RATE, 0.0),
+            (TRIM_POSITION, (trim + 4.0) * 100.0 / 17.5),
+        ] {
+            observations(&simulator, name, [value]);
+        }
+        {
+            let mut sim = simulator.borrow_mut();
+            sim.time = duration(100.5 + elapsed);
+            sim.clear_operations();
+        }
+        runtime.pre_update().unwrap();
+        for variable in [
+            TRUE_AIRSPEED,
+            CALIBRATED_AIRSPEED,
+            PLANE_ALTITUDE,
+            PITCH,
+            PITCH_RATE,
+            BANK,
+            ROLL_RATE,
+            "K:AXIS_ELEV_TRIM_SET",
+        ] {
+            assert!(!writes_to(&simulator, variable));
+        }
+        stick = -last_write(&simulator.borrow(), STICK_EVENTS[0]) / 16384.0;
+        if writes_to(&simulator, THROTTLE_EVENTS[0]) {
+            let axis = last_write(&simulator.borrow(), THROTTLE_EVENTS[0]);
+            assert_eq!(axis, last_write(&simulator.borrow(), THROTTLE_EVENTS[1]));
+            if axis > -0.45 * 16384.0 {
+                departed_idle.get_or_insert(elapsed);
+            }
+            if axis != lever {
+                lever = axis;
+                fixed_since = elapsed;
+                queue.push_back((elapsed + delay, lever));
+            }
+        }
+        if fixture.directory.read_dir().unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("telemetry_")
+        }) {
+            assert!((altitude - 16050.0).abs() <= 10.0);
+            assert!((ias - 142.0).abs() <= 1.0);
+            assert!(vs.abs() <= 50.0);
+            assert!(elapsed - fixed_since >= 3.0);
+            break;
+        }
+    }
+    assert!(departed_idle.is_some_and(|time| time < 3.0));
+    assert!(loss <= 100.0, "lost {loss:.2} ft");
+    runtime.stop().unwrap();
+    (elapsed, deviation)
+}
+
+#[test]
 fn descent_with_delayed_thrust_captures_speed_before_crossing_geometric_height() {
     let (fixture, mut runtime, simulator) = flight_runtime(
         "geometric_height = 505.0\ncalibrated_airspeed = 133.0\nvertical_speed = -656.0",

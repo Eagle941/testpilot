@@ -14,7 +14,7 @@ use testpilot_core::Simulator;
 
 use crate::air_data::{AirData, CALIBRATED_AIRSPEED, TRUE_AIRSPEED, read_indicated};
 use crate::configuration::{ramp_towards, validate_flight_condition_target, within};
-use crate::throttle::A32nxThrottles;
+use crate::throttle::{A32nxThrottles, LEVEL_RESPONSE_SECONDS};
 
 /// Maximum difference between Mach-derived CAS and the requested CAS, in knots.
 const RELEASE_TOLERANCE: f64 = 2.0;
@@ -44,10 +44,13 @@ const FULL_RECOVERY_ERROR: f64 = 7.0;
 const SPEED_RECOVERY_SECONDS: f64 = 16.0;
 /// Avoid holding maximum thrust merely to chase an unnecessarily high recovery rate.
 const MAX_RECOVERY_ACCELERATION: f64 = 0.5;
-/// Damping gain for lever movement still working through engine response, in kt/s per raw axis unit.
-const PENDING_THRUST_GAIN: f64 = 0.0004;
-/// Limit the damping term so measured drift retains authority under sustained disturbances.
-const MAX_PENDING_THRUST_ACCELERATION: f64 = 1.5;
+/// Bound the estimated exchange of height for airspeed in kt/s.
+const MAX_ENERGY_CORRECTION: f64 = 1.5;
+/// Faster recovery while the stick controller is also capturing altitude.
+const LEVEL_RECOVERY_SECONDS: f64 = 8.0;
+/// Raw EX1 units/s near level capture. Keep fine corrections below the
+/// coarse rate to avoid chasing delayed engine response through the target.
+const LEVEL_FINE_THROTTLE_RATE: f64 = 1536.0;
 /// CAS setpoint rate in knots per simulator second.
 const AIRSPEED_RATE: f64 = 5.0;
 /// Intermediate CAS ceiling while configured landing gear is not yet ready.
@@ -108,6 +111,8 @@ struct Ramp {
 struct Verification {
     /// Anchor for the short post-release diagnostic sequence.
     released_at: Duration,
+    /// Commanded TAS in knots at the final CAS setpoint, before natural flight.
+    release_tas: f64,
     /// Last complete sample or time of release before the first sample.
     sampled_at: Duration,
     /// Discard the initial setter echo before measuring natural drift.
@@ -225,6 +230,20 @@ impl std::fmt::Display for Ramp {
     }
 }
 
+/// Estimate the IAS drift in kt/s hidden by climbing faster or slower than
+/// demanded. From specific energy, dV/dt = g * excess_climb / TAS. Approximate
+/// the local CAS/TAS slope by their ratio at release. A sink gives a negative
+/// correction, anticipating the deceleration when the descent is arrested.
+fn energy_correction(cas: f64, tas: f64, excess_climb: f64) -> f64 {
+    let tas_mps = tas * (1852.0 / 3600.0);
+    let climb_mps = excess_climb * (0.3048 / 60.0);
+    if tas_mps <= 0.0 {
+        return 0.0;
+    }
+    (9.80665 * climb_mps / tas_mps * (cas / tas_mps))
+        .clamp(-MAX_ENERGY_CORRECTION, MAX_ENERGY_CORRECTION)
+}
+
 impl Verification {
     /// Sample each elapsed threshold once. A late frame logs only one real observation.
     fn log_due(&self, previous: Duration, now: Duration) -> bool {
@@ -244,6 +263,7 @@ impl Verification {
         target: f64,
         now: Duration,
         throttles: &mut A32nxThrottles,
+        excess_climb: Option<f64>,
     ) -> Command {
         let elapsed = now - self.sampled_at;
         let Some(reference) = self.reference_speed else {
@@ -264,17 +284,15 @@ impl Verification {
         }
         let seconds = elapsed.as_secs_f64();
         let drift = (observed - reference) / seconds;
-        let pending_acceleration = (throttles.pending_movement(elapsed) * PENDING_THRUST_GAIN)
-            .clamp(
-                -MAX_PENDING_THRUST_ACCELERATION,
-                MAX_PENDING_THRUST_ACCELERATION,
-            );
-        let predicted_drift = drift + pending_acceleration;
+        let energy = excess_climb.map(|vs| energy_correction(target, self.release_tas, vs));
+        let pending_acceleration = throttles.pending_acceleration(elapsed, energy.is_some());
+        let correction = energy.unwrap_or_default();
+        let predicted_drift = drift + pending_acceleration + correction;
         let stable = within_speed && drift.abs() <= DRIFT_TOLERANCE;
-        let increment = if stable {
+        let increment = if stable && correction.abs() <= DRIFT_TOLERANCE {
             0.0
         } else {
-            throttle_increment(target - observed, predicted_drift, seconds)
+            throttle_increment(target - observed, predicted_drift, seconds, energy)
         };
         let fixed_levers = throttles.adjust(increment);
         if stable && fixed_levers {
@@ -286,10 +304,9 @@ impl Verification {
         self.last_drift = Some(drift);
         self.sampled_at = now;
         println!(
-            "TESTPILOT: IAS settling t={:.6} s observed={observed:.4} kt target={:.4} kt drift={drift:+.4} kt/s predicted_drift={predicted_drift:+.4} kt/s throttles={:?}",
+            "TESTPILOT: IAS settling t={:.6} s elapsed={:.3} s observed={observed:.4} kt target={target:.4} kt drift={drift:+.4} kt/s energy_correction={correction:+.4} kt/s predicted_drift={predicted_drift:+.4} kt/s throttles={throttles:?}",
             now.as_secs_f64(),
-            target,
-            throttles,
+            (now - self.released_at).as_secs_f64(),
         );
 
         Command {
@@ -350,6 +367,7 @@ impl A32nxAirspeed {
         gear_mach: Option<f64>,
         now: Duration,
         gear_pending: bool,
+        excess_climb: Option<f64>,
     ) -> Result<Command, InitialisationError> {
         let previous = self.updated_at;
         self.updated_at = now;
@@ -380,7 +398,13 @@ impl A32nxAirspeed {
                         }
                     }
                 }
-                Ok(verification.advance(observed, self.target, now, &mut self.throttles))
+                Ok(verification.advance(
+                    observed,
+                    self.target,
+                    now,
+                    &mut self.throttles,
+                    excess_climb,
+                ))
             }
         }
     }
@@ -413,15 +437,20 @@ impl A32nxAirspeed {
     /// The final pitch ramp suspends speed updates. Restart both clocks on every
     /// release so even an immediate timeout has sampled_at <= updated_at.
     pub fn begin_stabilising(&mut self, now: Duration) {
-        if let AirspeedPhase::Repositioning(ramp) = &self.phase {
-            println!(
-                "TESTPILOT: speed release t={:.6} s {ramp}",
-                now.as_secs_f64()
-            );
-        }
+        let release_tas = match &self.phase {
+            AirspeedPhase::Repositioning(ramp) => {
+                println!(
+                    "TESTPILOT: speed release t={:.6} s {ramp}",
+                    now.as_secs_f64()
+                );
+                ramp.tas
+            }
+            AirspeedPhase::Stabilising(v) => v.release_tas,
+        };
         self.updated_at = now;
         self.phase = AirspeedPhase::Stabilising(Verification {
             released_at: now,
+            release_tas,
             sampled_at: now,
             reference_speed: None,
             last_drift: None,
@@ -469,20 +498,43 @@ impl A32nxAirspeed {
 }
 
 /// Acceleration feedback with a gradual transition from capture to coarse recovery.
-fn throttle_increment(speed_error: f64, predicted_drift: f64, seconds: f64) -> f64 {
-    let desired_drift = (speed_error / SPEED_RECOVERY_SECONDS)
+fn throttle_increment(
+    speed_error: f64,
+    predicted_drift: f64,
+    seconds: f64,
+    energy: Option<f64>,
+) -> f64 {
+    let (recovery_seconds, fine_rate) = if let Some(correction) = energy {
+        // Once the height exchange is small, allow the full engine response
+        // before chasing the remaining speed error. Blend between the two
+        // horizons to avoid abrupt lever changes around the drift tolerance.
+        let capture = (correction.abs() / DRIFT_TOLERANCE - 1.0).clamp(0.0, 1.0);
+        let settling = SPEED_RECOVERY_SECONDS + LEVEL_RESPONSE_SECONDS;
+        (
+            settling + capture * (LEVEL_RECOVERY_SECONDS - settling),
+            LEVEL_FINE_THROTTLE_RATE,
+        )
+    } else {
+        (SPEED_RECOVERY_SECONDS, FINE_THROTTLE_RATE)
+    };
+    let desired_drift = (speed_error / recovery_seconds)
         .clamp(-MAX_RECOVERY_ACCELERATION, MAX_RECOVERY_ACCELERATION);
     let acceleration_error = desired_drift - predicted_drift;
-    let (recovery_error, recovery_rate) = if acceleration_error < 0.0 {
-        (speed_error.abs(), THROTTLE_RATE)
-    } else {
+    // A descent can hide substantial underspeed while the engines spool up.
+    let developing_error = energy.unwrap_or_default().abs() * LEVEL_RESPONSE_SECONDS;
+    let recovery_error = speed_error.abs().max(developing_error);
+    let recovery_rate = if acceleration_error < 0.0 {
+        THROTTLE_RATE
+    } else if speed_error < 0.0 {
         // Thrust increases during overspeed stay at the fine rate.
-        (speed_error, THROTTLE_INCREASE_RATE)
+        fine_rate
+    } else {
+        THROTTLE_INCREASE_RATE
     };
     let capture_error = 2.0 * SPEED_TOLERANCE;
     let recovery_weight =
         ((recovery_error - capture_error) / (FULL_RECOVERY_ERROR - capture_error)).clamp(0.0, 1.0);
-    let rate = FINE_THROTTLE_RATE + (recovery_rate - FINE_THROTTLE_RATE) * recovery_weight;
+    let rate = fine_rate + (recovery_rate - fine_rate) * recovery_weight;
     acceleration_error.clamp(-1.0, 1.0) * rate * seconds
 }
 
@@ -515,12 +567,12 @@ mod tests {
         assert_eq!(first.throttle, Some(IDLE_AXIS));
         assert_eq!(control.ramp_seconds(false), 28.4);
         let paused = control
-            .advance(&mut sim, -30.0, None, Duration::ZERO, false)
+            .advance(&mut sim, -30.0, None, Duration::ZERO, false, None)
             .unwrap();
         assert_eq!(paused.tas, None);
         for (now, observed, demand) in [(0.1, -30.0, 0.5), (0.5, -0.1, 2.5), (1.0, 2.5, 5.0)] {
             let command = control
-                .advance(&mut sim, observed, None, duration(now), false)
+                .advance(&mut sim, observed, None, duration(now), false, None)
                 .unwrap();
             assert!((command.tas.unwrap() - demand).abs() < 1e-9);
             assert!(!control.is_ready());
@@ -540,7 +592,7 @@ mod tests {
             (6.0, 103.0, 142.0),
         ] {
             let command = speed
-                .advance(&mut sim, observed, None, duration(time), false)
+                .advance(&mut sim, observed, None, duration(time), false, None)
                 .unwrap();
             assert!((command.tas.unwrap() - expected).abs() < 1e-9);
             assert_eq!(speed.ramp_finished(), time >= 2.0);
@@ -566,7 +618,7 @@ mod tests {
             sim.set_reads(TRUE_AIRSPEED, [cas]);
             sim.set_reads(crate::air_data::AIRSPEED_MACH, [cas / 661.4786]);
             speed
-                .advance(&mut sim, 142.0, None, duration(time), false)
+                .advance(&mut sim, 142.0, None, duration(time), false, None)
                 .unwrap();
             assert_eq!(speed.ready_for_release(), ready, "at {time} s");
         }
@@ -587,7 +639,7 @@ mod tests {
             (7.0, false, 210.0),
         ] {
             let command = speed
-                .advance(&mut sim, 165.0, None, duration(time), pending)
+                .advance(&mut sim, 165.0, None, duration(time), pending, None)
                 .unwrap();
             assert!((command.tas.unwrap() - expected).abs() < 1e-9);
             assert_eq!(speed.ramp_finished(), time == 7.0);
@@ -611,7 +663,7 @@ mod tests {
             ] {
                 let now = duration(100.0) + Duration::from_millis(elapsed_ms);
                 let command = control
-                    .advance(&mut sim, observed, None, now, false)
+                    .advance(&mut sim, observed, None, now, false, None)
                     .unwrap();
                 // Readback follows the preceding command, one update behind.
                 observed = previous_demand;
@@ -813,6 +865,70 @@ mod tests {
     }
 
     #[test]
+    fn height_exchange_uses_release_tas_and_bounds_the_drift_estimate() {
+        let correction = |vs| energy_correction(142.0, 181.5982, vs);
+        assert_eq!(correction(0.0), 0.0);
+        assert!((correction(-1000.0) + 0.8106).abs() < 0.001);
+        assert_eq!(correction(1000.0), -correction(-1000.0));
+        assert_eq!(correction(5000.0), MAX_ENERGY_CORRECTION);
+        assert_eq!(correction(-5000.0), -MAX_ENERGY_CORRECTION);
+        assert_eq!(energy_correction(142.0, 0.0, -500.0), 0.0);
+    }
+
+    #[test]
+    fn sink_recovery_leaves_idle_before_ias_falls_out_of_band() {
+        let mut sim = flight_simulator();
+        let mut speed = stabilising(142.0);
+        // The first sample contains the IAS transient. At the next sample,
+        // IAS alone looks stable despite the rapidly developing descent.
+        for (elapsed, ias, excess) in [
+            (0.5, 139.09, -210.0),
+            (1.5, 141.34, -850.0),
+            (2.5, 141.30, -1500.0),
+        ] {
+            let command = speed
+                .advance(
+                    &mut sim,
+                    ias,
+                    None,
+                    duration(100.0 + elapsed),
+                    false,
+                    Some(excess),
+                )
+                .unwrap();
+            assert!(command.tas.is_none());
+            if elapsed == 2.5 {
+                assert!(command.throttle.unwrap() > -0.45 * 16384.0);
+            }
+        }
+    }
+
+    #[test]
+    fn predicted_zero_drift_cannot_replace_measured_ias_stability() {
+        let mut sim = flight_simulator();
+        let mut speed = stabilising(142.0);
+        // Actual drift exceeds tolerance while IAS stays inside the speed
+        // band, the prediction cancels the drift, and the levers remain fixed.
+        let bias = energy_correction(142.0, 142.0, 100.0);
+        assert!(bias > DRIFT_TOLERANCE);
+        for tick in 0..=5 {
+            let t = f64::from(tick);
+            speed
+                .advance(
+                    &mut sim,
+                    142.9 - t * bias,
+                    None,
+                    duration(100.5 + t),
+                    false,
+                    Some(100.0),
+                )
+                .unwrap();
+            assert_eq!(speed.throttles.command(), IDLE_AXIS);
+            assert!(!speed.is_ready());
+        }
+    }
+
+    #[test]
     fn late_diagnostics_sample_once_and_read_errors_do_not_interrupt_throttle_feedback() {
         let mut sim = flight_simulator();
         let mut control = stabilising(250.0);
@@ -822,7 +938,7 @@ mod tests {
         for (now, expected_reads) in [(100.6, 1), (100.6, 0), (101.6, 1), (102.6, 0)] {
             sim.clear_operations();
             let command = control
-                .advance(&mut sim, 240.0, None, duration(now), false)
+                .advance(&mut sim, 240.0, None, duration(now), false, None)
                 .unwrap();
             assert!(command.tas.is_none());
             assert_eq!(command.throttle.is_some(), now >= 101.6);
@@ -838,7 +954,7 @@ mod tests {
         let mut sim = flight_simulator();
         let mut control = stabilising(0.5);
         assert!(matches!(
-            control.advance(&mut sim, -0.1, None, duration(100.5), false),
+            control.advance(&mut sim, -0.1, None, duration(100.5), false, None),
             Err(InitialisationError::InvalidReadback {
                 variable: CALIBRATED_AIRSPEED,
                 value: -0.1,
@@ -853,17 +969,17 @@ mod tests {
         let mut sim = flight_simulator();
         let mut control = stabilising(250.0);
         control
-            .advance(&mut sim, 245.0, None, duration(100.5), false)
+            .advance(&mut sim, 245.0, None, duration(100.5), false, None)
             .unwrap();
         let thrust = control
-            .advance(&mut sim, 244.0, None, duration(101.5), false)
+            .advance(&mut sim, 244.0, None, duration(101.5), false, None)
             .unwrap()
             .throttle
             .unwrap();
         assert!(thrust > IDLE_AXIS);
         for now in [102.5, 103.5, 106.5] {
             control
-                .advance(&mut sim, 250.0, None, duration(now), false)
+                .advance(&mut sim, 250.0, None, duration(now), false, None)
                 .unwrap();
         }
         assert!(control.is_ready());
@@ -878,12 +994,12 @@ mod tests {
         assert!(diagnostic.contains("drift=pending"));
         for now in [110.0, 110.5, 111.49] {
             let command = control
-                .advance(&mut sim, 250.0, None, duration(now), false)
+                .advance(&mut sim, 250.0, None, duration(now), false, None)
                 .unwrap();
             assert!(command.tas.is_none() && command.throttle.is_none());
         }
         let command = control
-            .advance(&mut sim, 250.0, None, duration(111.5), false)
+            .advance(&mut sim, 250.0, None, duration(111.5), false, None)
             .unwrap();
         assert_eq!(command.throttle, Some(previous));
     }
@@ -896,7 +1012,7 @@ mod tests {
         let mut now = 100.5;
         let mut observed = 230.0;
         let baseline = control
-            .advance(&mut sim, observed, None, duration(now), false)
+            .advance(&mut sim, observed, None, duration(now), false, None)
             .unwrap();
         assert!(baseline.throttle.is_none());
         // Acceleration beyond the recovery demand reduces thrust even below target.
@@ -908,7 +1024,7 @@ mod tests {
                 now += 1.0;
                 observed += delta;
                 let command = control
-                    .advance(&mut sim, observed, None, duration(now), false)
+                    .advance(&mut sim, observed, None, duration(now), false, None)
                     .unwrap();
                 assert!(!control.is_ready());
                 assert!(command.tas.is_none());
@@ -930,15 +1046,15 @@ mod tests {
             let noise = if tick % 2 == 0 { 0.0002 } else { -0.0002 };
             let now = duration(100.0 + f64::from(tick) / 60.0);
             control
-                .advance(&mut sim, 250.0 + noise, None, now, false)
+                .advance(&mut sim, 250.0 + noise, None, now, false, None)
                 .unwrap();
             assert!(!control.is_ready());
         }
         control
-            .advance(&mut sim, 249.9, None, duration(101.5), false)
+            .advance(&mut sim, 249.9, None, duration(101.5), false, None)
             .unwrap();
         let correction = control
-            .advance(&mut sim, 249.6, None, duration(102.5), false)
+            .advance(&mut sim, 249.6, None, duration(102.5), false, None)
             .unwrap();
         assert!(correction.throttle.unwrap() > IDLE_AXIS + 383.0);
     }
@@ -1001,13 +1117,13 @@ mod tests {
                 (106.5, settled),
             ] {
                 control
-                    .advance(&mut sim, observed, None, duration(now), false)
+                    .advance(&mut sim, observed, None, duration(now), false, None)
                     .unwrap();
                 assert!(!control.is_ready());
             }
             for now in [107.0, 108.5, 109.0, 110.5, 110.5, 112.5] {
                 let command = control
-                    .advance(&mut sim, settled, None, duration(now), false)
+                    .advance(&mut sim, settled, None, duration(now), false, None)
                     .unwrap();
                 assert!(command.tas.is_none());
                 assert_eq!(
@@ -1157,7 +1273,14 @@ mod tests {
                 speed += (acceleration + release_disturbance) * dt;
                 peak_speed = peak_speed.max(speed);
                 let demand = control
-                    .advance(&mut sim, speed, None, duration(100.0 + elapsed), false)
+                    .advance(
+                        &mut sim,
+                        speed,
+                        None,
+                        duration(100.0 + elapsed),
+                        false,
+                        None,
+                    )
                     .unwrap();
                 assert!(demand.tas.is_none());
                 if let Some(next) = demand.throttle {
@@ -1209,7 +1332,7 @@ mod tests {
                 speed += (0.0002 * (engine_axis + 2400.0)).min(0.4) * dt;
                 peak_speed = peak_speed.max(speed);
                 let demand = control
-                    .advance(&mut sim, speed, None, duration(now), false)
+                    .advance(&mut sim, speed, None, duration(now), false, None)
                     .unwrap();
                 ready = control.is_ready();
                 assert!(demand.tas.is_none());
@@ -1380,7 +1503,9 @@ mod tests {
             let mut now = duration(100.5);
             let mut axis = IDLE_AXIS;
             for _ in 0..512 {
-                let demand = speed.advance(&mut sim, baseline, None, now, false).unwrap();
+                let demand = speed
+                    .advance(&mut sim, baseline, None, now, false, None)
+                    .unwrap();
                 axis = demand.throttle.unwrap_or(axis);
                 now += Duration::from_secs(2);
                 if axis == 16384.0 {
@@ -1388,7 +1513,9 @@ mod tests {
                 }
             }
             assert_eq!(axis, 16384.0);
-            let demand = speed.advance(&mut sim, observed, None, now, false).unwrap();
+            let demand = speed
+                .advance(&mut sim, observed, None, now, false, None)
+                .unwrap();
             let reduction = axis - demand.throttle.unwrap();
             assert!((1.0..=maximum_reduction).contains(&reduction));
         }
@@ -1399,10 +1526,10 @@ mod tests {
         let mut sim = flight_simulator();
         let mut control = stabilising(287.0);
         control
-            .advance(&mut sim, 290.059, None, duration(100.5), false)
+            .advance(&mut sim, 290.059, None, duration(100.5), false, None)
             .unwrap();
         let demand = control
-            .advance(&mut sim, 289.530, None, duration(101.513), false)
+            .advance(&mut sim, 289.530, None, duration(101.513), false, None)
             .unwrap();
         let increase = demand.throttle.unwrap() - IDLE_AXIS;
         assert!((0.0..=1024.0).contains(&increase));

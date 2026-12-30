@@ -97,7 +97,7 @@ impl Profile {
     /// then replaces it. Vertical speed uses a fixed time to the target.
     fn altitude_seed(&self, phase: &Phase, target: f64) -> Result<f64, InitialisationError> {
         match (self.longitudinal(), phase) {
-            (_, Phase::FinalRamp(plan) | Phase::Capturing(plan)) => Ok(plan.seed),
+            (_, Phase::FinalRamp(plan) | Phase::Capturing(plan, _)) => Ok(plan.seed),
             (Some(Longitudinal::Pitch(_)), _) => Ok(target + flight_path::PITCH_PROBE_CLEARANCE),
             (Some(Longitudinal::VerticalSpeed(speed)), _) => {
                 A32nxFlightPath::reposition_altitude(target, speed)
@@ -109,7 +109,7 @@ impl Profile {
     /// Positive for a climb, negative for a descent and zero during the probe.
     fn direction(&self, phase: &Phase) -> f64 {
         match (self.longitudinal(), phase) {
-            (_, Phase::Capturing(plan)) => plan.direction,
+            (_, Phase::Capturing(plan, _)) => plan.direction,
             (Some(Longitudinal::VerticalSpeed(speed)), _) if speed != 0.0 => speed.signum(),
             _ => 0.0,
         }
@@ -146,8 +146,8 @@ struct Pending {
 pub enum Phase {
     /// Direct setters and the initial trim seed.
     Repositioning,
-    /// Ordinary verification after release.
-    Stabilising,
+    /// Ordinary verification, timed from release.
+    Stabilising(Duration),
     /// Measure the trend at the staging altitude.
     Measuring(PitchProbe),
     /// Re-inhibit on the following update, without another attitude sample.
@@ -159,8 +159,8 @@ pub enum Phase {
     },
     /// Reposition to the measured seed without commanding speed or trim.
     FinalRamp(PitchApproach),
-    /// Approach the requested altitude with pitch feedback.
-    Capturing(PitchApproach),
+    /// Approach the requested altitude with pitch feedback, timed from the second release.
+    Capturing(PitchApproach, Duration),
 }
 
 impl Phase {
@@ -168,9 +168,10 @@ impl Phase {
     pub fn released(&self) -> bool {
         match self {
             Self::Repositioning | Self::FinalRamp(_) => false,
-            Self::Stabilising | Self::Measuring(_) | Self::Planned { .. } | Self::Capturing(_) => {
-                true
-            }
+            Self::Stabilising(_)
+            | Self::Measuring(_)
+            | Self::Planned { .. }
+            | Self::Capturing(..) => true,
         }
     }
 }
@@ -326,14 +327,15 @@ impl Flight {
             .map(|target| Orientation::bank(sim, target))
             .transpose()?;
         self.advance_altitude(sim, now, phase)?;
-        let speed = self.advance_speed(sim, now, phase, gear_speed, equipment.gear_pending())?;
-        let frame = Frame {
+        let mut frame = Frame {
             now,
             pitch,
             bank,
-            speed,
+            speed: airspeed::Command::default(),
         };
+        // Thrust compensation uses this frame's pre-command vertical guidance.
         self.advance_path(sim, phase, first, &frame)?;
+        frame.speed = self.advance_speed(sim, now, phase, gear_speed, equipment.gear_pending())?;
         Ok(frame)
     }
 
@@ -378,7 +380,8 @@ impl Flight {
             None => (air_data::read_indicated(sim)?, None),
         };
         if let Some(speed) = &mut self.speed {
-            return speed.advance(sim, indicated, mach, now, gear_pending);
+            let excess_climb = self.path.as_ref().and_then(A32nxFlightPath::excess_climb);
+            return speed.advance(sim, indicated, mach, now, gear_pending, excess_climb);
         }
         let (speed, command) =
             A32nxAirspeed::prepare(sim, indicated, mach, target, now, gear_pending)?;
@@ -501,17 +504,17 @@ impl Flight {
             speed.begin_stabilising(now);
         }
         match phase {
-            Phase::FinalRamp(plan) => Phase::Capturing(*plan),
+            Phase::FinalRamp(plan) => Phase::Capturing(*plan, now),
             _ if self.profile.pitch().is_some() && self.altitude_target.is_some() => {
                 Phase::Measuring(PitchProbe::new(now))
             }
-            _ => Phase::Stabilising,
+            _ => Phase::Stabilising(now),
         }
     }
 
     /// Check the current frame against the playback target, never the staging seed.
     fn altitude_ready(&self, phase: &Phase, frame: &Frame, target: f64) -> bool {
-        if !matches!(phase, Phase::Stabilising | Phase::Capturing(_)) {
+        if !matches!(phase, Phase::Stabilising(_) | Phase::Capturing(..)) {
             return false;
         }
         if let Some(path) = &self.path {
@@ -547,6 +550,18 @@ impl Flight {
             path: self.profile.longitudinal().filter(|_| !path_ready),
             roll: self.explicit_roll && !frame.roll_ready(self.path.is_some()),
         };
+
+        if configuration_ready
+            && self.is_ready()
+            && self.controlled()
+            && let Phase::Stabilising(released) | Phase::Capturing(_, released) = phase
+        {
+            println!(
+                "TESTPILOT: stabilisation complete t={:.6} s elapsed={:.3} s",
+                frame.now.as_secs_f64(),
+                (frame.now - *released).as_secs_f64()
+            );
+        }
 
         let (Some(path), Some((reference, target)), Some(mode)) = (
             &self.path,
@@ -706,7 +721,10 @@ mod tests {
             approach.seed
         );
         assert_eq!(pitch.direction(&Phase::Repositioning), 0.0);
-        assert_eq!(pitch.direction(&Phase::Capturing(approach)), -1.0);
+        assert_eq!(
+            pitch.direction(&Phase::Capturing(approach, Duration::ZERO)),
+            -1.0
+        );
         assert_eq!(pitch.approach_seconds(), 120.0);
 
         for speed in [-500.0, 0.0, 500.0] {
@@ -720,7 +738,10 @@ mod tests {
                     .unwrap(),
                 10000.0 - speed
             );
-            assert_eq!(profile.direction(&Phase::Stabilising), speed / 500.0);
+            assert_eq!(
+                profile.direction(&Phase::Stabilising(Duration::ZERO)),
+                speed / 500.0
+            );
             assert_eq!(
                 profile.approach_seconds(),
                 if speed == 0.0 { 0.0 } else { 60.0 }
