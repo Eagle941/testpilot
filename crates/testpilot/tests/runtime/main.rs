@@ -10,7 +10,7 @@ use testpilot_a32nx::{
     InitialisationError,
     testing::{
         Failure, FakeSimulator, Operation, duration, flight_observations, last_write,
-        lever_simulator, packed, write_operations,
+        lever_simulator, packed, payload_observations, write_operations,
     },
 };
 use testpilot_config::{Altitude, LandingGear, Longitudinal};
@@ -274,6 +274,23 @@ fn flight_runtime(settings: &str) -> (Fixture, Runtime, SimulatorHandle) {
 
     flight_observations(&mut simulator.borrow_mut());
     (fixture, runtime, simulator)
+}
+
+/// Advance an armed run through payload submission, confirmation and start.
+/// The next callback will observe actual mass for the first time.
+fn start_loading(runtime: &mut Runtime, simulator: &SimulatorHandle, zfw: f64, zfw_cg: f64) {
+    runtime.pre_update().unwrap();
+    payload_observations(&mut simulator.borrow_mut(), zfw, zfw_cg);
+    for start in [false, true] {
+        simulator.borrow_mut().time += duration(0.01);
+        runtime.pre_update().unwrap();
+        for flag in [
+            "L:A32NX_BOARDING_STARTED_BY_USR",
+            "L:A32NX_REFUEL_STARTED_BY_USR",
+        ] {
+            assert_eq!(writes_to(simulator, flag), start);
+        }
+    }
 }
 
 /// Submit the initial setpoint, then supply two later samples 250 ms apart.

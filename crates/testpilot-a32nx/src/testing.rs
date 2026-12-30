@@ -219,6 +219,27 @@ pub fn last_write(simulator: &FakeSimulator, expected: &str) -> f64 {
         .unwrap_or_else(|| panic!("missing write to {expected}"))
 }
 
+/// Echo the submitted stations through confirmation and start. The two
+/// airframe outputs are independent samples supplied by each scenario.
+pub fn payload_observations(simulator: &mut FakeSimulator, zfw: f64, zfw_cg: f64) {
+    for variable in [
+        "L:A32NX_WB_PER_PAX_WEIGHT",
+        "L:A32NX_WB_PER_BAG_WEIGHT",
+        "L:A32NX_PAX_A_DESIRED",
+        "L:A32NX_PAX_B_DESIRED",
+        "L:A32NX_PAX_C_DESIRED",
+        "L:A32NX_PAX_D_DESIRED",
+        "L:A32NX_CARGO_FWD_BAGGAGE_CONTAINER_DESIRED",
+        "L:A32NX_CARGO_AFT_CONTAINER_DESIRED",
+        "L:A32NX_CARGO_AFT_BAGGAGE_DESIRED",
+        "L:A32NX_CARGO_AFT_BULK_LOOSE_DESIRED",
+    ] {
+        simulator.set_reads(variable, [last_write(simulator, variable); 2]);
+    }
+    simulator.set_reads("L:A32NX_AIRFRAME_ZFW_DESIRED", [zfw; 2]);
+    simulator.set_reads("L:A32NX_AIRFRAME_ZFW_CG_PERCENT_MAC_DESIRED", [zfw_cg; 2]);
+}
+
 /// Airborne cockpit with ready flaps and gear down.
 pub fn lever_simulator() -> FakeSimulator {
     let mut simulator = FakeSimulator::new(duration(100.0));

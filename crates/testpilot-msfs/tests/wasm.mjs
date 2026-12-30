@@ -15,7 +15,7 @@ const PRE_INSTALL = 2, POST_INSTALL = 3, PRE_UPDATE = 6, PRE_KILL = 12, POST_KIL
 const ARMED = "REPLAYER_ARMED";
 
 function gauge(t, {
-    input = "L:TEST", setup = "", simvars = {}, setters = [],
+    input = "L:TEST", setup = "", simvars = {}, localVars = {}, setters = [],
     status = 1, modelAvailable = true, faultAt, primeWind = input === "WIND:X", atmosphereStride = 308,
 } = {}) {
     const work = mkdtempSync(join(tmpdir(), "testpilot-"));
@@ -51,6 +51,7 @@ ${setup ? "[initialisation]\n" + setup : ""}
     const locals = {
         [ARMED]: 0, TEST: 0, A32NX_IS_READY: 1, A32NX_HYD_TRIM_WHEEL_PERCENT: 22,
         A32NX_IS_FLAPS_MOVING: 0, A32NX_IS_SLATS_MOVING: 0,
+        ...localVars,
     };
     const names = Object.keys(locals);
     let frame = 0;
@@ -285,6 +286,63 @@ variable = "WIND:Z"
     assert.match(stopped, /sim_time=23.000s.*command=\[0.000, 0.000, 0.000\]/);
     sim.update(5);
     assert.equal(sim.log(), stopped);
+});
+
+test("A32NX confirms the payload before boarding and refuelling on a fresh and a repeated run", t => {
+    const sim = gauge(t, {
+        setup: "zfw = 52814.0\ngw = 55347.0\ngwcg = 40.0",
+        localVars: {
+            A32NX_DEVELOPER_STATE: 0,
+            A32NX_WB_PER_PAX_WEIGHT: 0, A32NX_WB_PER_BAG_WEIGHT: 0,
+            A32NX_PAX_A_DESIRED: 0, A32NX_PAX_B_DESIRED: 0, A32NX_PAX_C_DESIRED: 0, A32NX_PAX_D_DESIRED: 0,
+            A32NX_CARGO_FWD_BAGGAGE_CONTAINER_DESIRED: 0, A32NX_CARGO_AFT_CONTAINER_DESIRED: 0,
+            A32NX_CARGO_AFT_BAGGAGE_DESIRED: 0, A32NX_CARGO_AFT_BULK_LOOSE_DESIRED: 0,
+            A32NX_AIRFRAME_ZFW_DESIRED: 44498, A32NX_AIRFRAME_ZFW_CG_PERCENT_MAC_DESIRED: 40.05,
+            A32NX_FUEL_LEFT_AUX_DESIRED: 0, A32NX_FUEL_RIGHT_AUX_DESIRED: 0,
+            A32NX_FUEL_LEFT_MAIN_DESIRED: 0, A32NX_FUEL_RIGHT_MAIN_DESIRED: 0,
+            A32NX_FUEL_CENTER_DESIRED: 0, A32NX_FUEL_TOTAL_DESIRED: 0, A32NX_FUEL_DESIRED_PERCENT: 0,
+            A32NX_BOARDING_RATE: 1, A32NX_EFB_REFUEL_RATE_SETTING: 1,
+            A32NX_BOARDING_STARTED_BY_USR: 0, A32NX_REFUEL_STARTED_BY_USR: 0,
+            A32NX_AIRFRAME_ZFW: 42500, A32NX_AIRFRAME_GW: 45033, A32NX_AIRFRAME_GW_CG_PERCENT_MAC: 31.42,
+        },
+    });
+    const v = sim.locals;
+    for (const run of [1, 2]) {
+        v[ARMED] = 1;
+        sim.update(2); // Arm, then submit stations.
+        assert.deepEqual([v.A32NX_PAX_A_DESIRED, v.A32NX_PAX_B_DESIRED, v.A32NX_PAX_C_DESIRED,
+            v.A32NX_PAX_D_DESIRED], [1048575, 16777215, 134217727, 268435455]);
+        if (run === 1) {
+            sim.update(3); // Aircraft has yet to publish the new target.
+            assert.equal(v.A32NX_FUEL_TOTAL_DESIRED, 0);
+            v.A32NX_AIRFRAME_ZFW_DESIRED = 52814;
+            v.A32NX_AIRFRAME_ZFW_CG_PERCENT_MAC_DESIRED = 39.25;
+        }
+        sim.update();
+        assert.equal(v.A32NX_BOARDING_STARTED_BY_USR, 0);
+        assert.equal(v.A32NX_REFUEL_STARTED_BY_USR, 0);
+        sim.update();
+        assert.equal(v.A32NX_BOARDING_STARTED_BY_USR, 1);
+        assert.equal(v.A32NX_REFUEL_STARTED_BY_USR, 1);
+        assert.equal(v.A32NX_IS_READY, 0);
+        v.A32NX_BOARDING_STARTED_BY_USR = v.A32NX_REFUEL_STARTED_BY_USR = 0;
+        v.A32NX_AIRFRAME_ZFW = 52814;
+        v.A32NX_AIRFRAME_GW = 55347;
+        v.A32NX_AIRFRAME_GW_CG_PERCENT_MAC = 40;
+        sim.update();
+        assert.equal(v.A32NX_IS_READY, 1);
+        assert.equal(v.A32NX_DEVELOPER_STATE, 0);
+        assert.equal(sim.log().match(/loading complete t=/g)?.length, run);
+        sim.update(3); // Finish playback and observe the idle arming reset.
+        assert.equal(v[ARMED], 0);
+        assert.equal(sim.telemetry(), "alt.time,alt.value,x.time,x.value\n0,12345,0,2\n1,12345,1,3\n");
+        // Both simulated runs can finish in one UTC second. Clear only this fixture's CSV.
+        if (run === 1) {
+            const file = readdirSync(sim.work).find(name => name.startsWith("telemetry_"));
+            rmSync(join(sim.work, file));
+        }
+    }
+    assert.doesNotMatch(sim.log(), /TESTPILOT ERROR/);
 });
 
 test("wind holds the first sample through aircraft setup and starts replay at zero", t => {

@@ -17,7 +17,8 @@ fn negative_ias_before_and_after_loading_delays_gear_but_allows_acceleration() {
         [-31.31658172607422, -30.0, -0.1, 1.25],
     );
     runtime.pre_update().unwrap(); // Arm.
-    runtime.pre_update().unwrap(); // Observe for the deadline and load.
+    start_loading(&mut runtime, &simulator, 49106.0, 29.59);
+    runtime.pre_update().unwrap(); // Confirm actual masses.
     assert!(!writes_to(&simulator, TRUE_AIRSPEED));
     for (now, demand, retract) in [
         (100.25, 0.0, false),

@@ -43,6 +43,7 @@ fn ths_only_initialisation_does_not_load_or_read_mass_balance() {
 fn loading_finishes_before_trim_setup_and_is_not_restarted_during_trim_verification() {
     let (fixture, mut runtime, simulator) = trim_runtime();
     runtime.pre_update().unwrap();
+    start_loading(&mut runtime, &simulator, 60000.0, 23.94);
     for now in [100.5, 101.0, 102.0] {
         simulator.borrow_mut().time = duration(now);
         runtime.pre_update().unwrap();
@@ -52,7 +53,7 @@ fn loading_finishes_before_trim_setup_and_is_not_restarted_during_trim_verificat
     assert_eq!(simulator.borrow().operations.iter().filter(|op|
         matches!(op, Operation::Write { variable, value: 1.0 } if variable == "K:AXIS_ELEV_TRIM_SET")
     ).count(), 2);
-    // The first setup update loads; subsequent updates only retry trim.
+    // Trim verification must not trigger another boarding request.
     assert_eq!(simulator.borrow().operations.iter().filter(|op|
         matches!(op, Operation::Write { variable, .. } if variable == "L:A32NX_BOARDING_STARTED_BY_USR")
     ).count(), 1);
@@ -81,6 +82,7 @@ fn trim_failures_and_timeout_stop_without_telemetry() {
         if matches!(&failure, Some(Failure::Read(variable)) if variable == "L:A32NX_HYD_TRIM_WHEEL_PERCENT")
             || matches!(&failure, Some(Failure::Write(variable)) if variable == "K:AXIS_ELEV_TRIM_SET")
         {
+            start_loading(&mut runtime, &simulator, 60000.0, 23.94);
             runtime.pre_update().unwrap();
         }
         let timeout = failure.is_none();

@@ -1,5 +1,159 @@
 use super::*;
 
+const REPORTED_LOAD: &str =
+    "zfw = 52814.0\ngw = 55347.0\ngwcg = 40.0\nflaps = 1\nlanding_gear = 'down'";
+
+#[test]
+fn delayed_payload_and_a_changed_station_hold_both_starts_until_reconfirmed() {
+    let (fixture, mut runtime, simulator) = lever_runtime(REPORTED_LOAD);
+    runtime.pre_update().unwrap();
+    runtime.pre_update().unwrap();
+    let submitted = write_operations(&simulator.borrow());
+    assert!(!writes_to(&simulator, "L:A32NX_FUEL_TOTAL_DESIRED"));
+    assert!(!writes_to(&simulator, "L:A32NX_BOARDING_STARTED_BY_USR"));
+    assert!(!writes_to(&simulator, "L:A32NX_REFUEL_STARTED_BY_USR"));
+
+    // Actual mass already agrees. Neither it nor an echo of the station
+    // writes is sufficient while the aircraft's desired ZFW is stale.
+    for (variable, value) in [
+        ("L:A32NX_AIRFRAME_ZFW", 52814.0),
+        ("L:A32NX_AIRFRAME_GW", 55347.0),
+        ("L:A32NX_AIRFRAME_GW_CG_PERCENT_MAC", 40.0),
+    ] {
+        observations(&simulator, variable, [value; 2]);
+    }
+    payload_observations(&mut simulator.borrow_mut(), 52814.0, 39.25);
+    observations(
+        &simulator,
+        "L:A32NX_AIRFRAME_ZFW_DESIRED",
+        [44498.0, 52814.0, 52814.0],
+    );
+    for now in [100.1, 101.25, 101.26] {
+        if now == 101.26 {
+            // A valid confirmation on the previous frame must not authorise a stale start.
+            observations(&simulator, "L:A32NX_PAX_D_DESIRED", [0.0]);
+        }
+        simulator.borrow_mut().time = duration(now);
+        runtime.pre_update().unwrap();
+        assert_eq!(write_operations(&simulator.borrow()), submitted);
+        assert_no_telemetry(&fixture);
+    }
+
+    payload_observations(&mut simulator.borrow_mut(), 52814.0, 39.25);
+    simulator.borrow_mut().time = duration(120.0);
+    runtime.pre_update().unwrap();
+    assert_eq!(write_operations(&simulator.borrow()), submitted);
+    simulator.borrow_mut().time = duration(120.1);
+    runtime.pre_update().unwrap();
+    let started = write_operations(&simulator.borrow());
+    assert_eq!(started.len(), submitted.len() + 11);
+    for flag in [
+        "L:A32NX_BOARDING_STARTED_BY_USR",
+        "L:A32NX_REFUEL_STARTED_BY_USR",
+    ] {
+        assert_eq!(last_write(&simulator.borrow(), flag), 1.0);
+    }
+    simulator.borrow_mut().time = duration(120.2);
+    runtime.pre_update().unwrap();
+    assert_eq!(write_operations(&simulator.borrow()), started);
+    assert_no_telemetry(&fixture);
+    simulator.borrow_mut().time = duration(120.3);
+    runtime.pre_update().unwrap();
+    assert!(writes_to(&simulator, "K:FLAPS_1"));
+    assert!(writes_to(&simulator, "K:GEAR_DOWN"));
+    assert_eq!(fixture.telemetry_contents().lines().count(), 1);
+    runtime.stop().unwrap();
+}
+
+#[test]
+fn missing_passenger_targets_time_out_without_boarding_or_refuelling() {
+    let (fixture, mut runtime, simulator) = lever_runtime(REPORTED_LOAD);
+    runtime.pre_update().unwrap();
+    runtime.pre_update().unwrap();
+    payload_observations(&mut simulator.borrow_mut(), 44498.0, 40.05);
+    for cabin in ["A", "B", "C", "D"] {
+        observations(&simulator, &format!("L:A32NX_PAX_{cabin}_DESIRED"), [0.0]);
+    }
+    observations(&simulator, "L:A32NX_AIRFRAME_ZFW", [42500.0]);
+    simulator.borrow_mut().time = duration(159.99);
+    runtime.pre_update().unwrap();
+    simulator.borrow_mut().time = duration(160.0);
+    let error = runtime.pre_update().unwrap_err();
+    let Some(InitialisationError::Timeout {
+        details, pending, ..
+    }) = error.downcast_ref()
+    else {
+        panic!("{error}");
+    };
+    assert_eq!(pending, &["zfw", "gw", "gwcg", "flaps", "landing_gear"]);
+    assert!(details.contains("Waiting for payload confirmation"));
+    assert!(details.contains("A32NX_AIRFRAME_ZFW_DESIRED: expected=52814, observed=44498"));
+    assert!(
+        details
+            .contains("A32NX_AIRFRAME_ZFW_CG_PERCENT_MAC_DESIRED: expected=39.25, observed=40.05")
+    );
+    assert!(details.contains("A32NX_PAX_D_DESIRED: expected=268435455, observed=0"));
+    assert!(!details.contains("CARGO_"));
+    assert!(!writes_to(&simulator, "L:A32NX_FUEL_TOTAL_DESIRED"));
+    assert!(!writes_to(&simulator, "L:A32NX_BOARDING_STARTED_BY_USR"));
+    assert!(!writes_to(&simulator, "L:A32NX_REFUEL_STARTED_BY_USR"));
+    assert!(!writes_to(&simulator, "K:FLAPS_1"));
+    assert!(!writes_to(&simulator, "K:GEAR_DOWN"));
+    assert_eq!(last_write(&simulator.borrow(), AIRCRAFT_READY), 1.0);
+    assert_eq!(last_write(&simulator.borrow(), DEVELOPER_STATE), 0.0);
+    assert_eq!(last_write(&simulator.borrow(), ARMED_VARIABLE), 0.0);
+    assert_no_telemetry(&fixture);
+}
+
+#[test]
+fn deadline_precedes_start_even_after_successful_payload_confirmation() {
+    let (fixture, mut runtime, simulator) = lever_runtime(REPORTED_LOAD);
+    runtime.pre_update().unwrap();
+    runtime.pre_update().unwrap();
+    payload_observations(&mut simulator.borrow_mut(), 52814.0, 39.25);
+    simulator.borrow_mut().time = duration(159.99);
+    runtime.pre_update().unwrap();
+    simulator.borrow_mut().time = duration(160.0);
+    let error = runtime.pre_update().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Payload confirmed on the previous update")
+    );
+    assert!(!writes_to(&simulator, "L:A32NX_FUEL_TOTAL_DESIRED"));
+    assert!(!writes_to(&simulator, "L:A32NX_BOARDING_STARTED_BY_USR"));
+    assert!(!writes_to(&simulator, "L:A32NX_REFUEL_STARTED_BY_USR"));
+    assert_no_telemetry(&fixture);
+}
+
+#[test]
+fn confirmation_read_failure_and_start_write_failure_both_release_inhibits() {
+    for failure in [
+        Failure::Read("L:A32NX_AIRFRAME_ZFW_CG_PERCENT_MAC_DESIRED".to_owned()),
+        Failure::Write("L:A32NX_FUEL_TOTAL_DESIRED".to_owned()),
+    ] {
+        let (fixture, mut runtime, simulator) = lever_runtime(REPORTED_LOAD);
+        runtime.pre_update().unwrap();
+        runtime.pre_update().unwrap();
+        payload_observations(&mut simulator.borrow_mut(), 52814.0, 39.25);
+        if matches!(failure, Failure::Write(_)) {
+            runtime.pre_update().unwrap();
+        }
+        simulator.borrow_mut().failures.push(failure);
+        let error = runtime.pre_update().unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<InitialisationError>(),
+            Some(InitialisationError::Readback(_) | InitialisationError::Submit(_))
+        ));
+        assert!(!writes_to(&simulator, "L:A32NX_BOARDING_STARTED_BY_USR"));
+        assert!(!writes_to(&simulator, "L:A32NX_REFUEL_STARTED_BY_USR"));
+        assert_eq!(last_write(&simulator.borrow(), AIRCRAFT_READY), 1.0);
+        assert_eq!(last_write(&simulator.borrow(), DEVELOPER_STATE), 0.0);
+        assert_eq!(last_write(&simulator.borrow(), ARMED_VARIABLE), 0.0);
+        assert_no_telemetry(&fixture);
+    }
+}
+
 #[test]
 fn loading_finishes_before_any_reposition_commands_and_ramps_start_from_fresh_observations() {
     let (fixture, mut runtime, simulator) = flight_runtime(&format!(
@@ -7,8 +161,9 @@ fn loading_finishes_before_any_reposition_commands_and_ramps_start_from_fresh_ob
     ));
     observations(&simulator, "L:A32NX_HYD_TRIM_WHEEL_PERCENT", [0.0; 4]);
     runtime.pre_update().unwrap();
+    start_loading(&mut runtime, &simulator, 60000.0, 23.94);
     for (now, zfw, gw, gwcg) in [
-        (100.0, 59000.0, 65000.0, 25.0),
+        (100.1, 59000.0, 65000.0, 25.0),
         (110.0, 60000.0, 64800.0, 25.0),
         (120.0, 60000.0, 65000.0, 26.0),
         (130.0, 60000.0, 65000.0, 25.0),
@@ -26,42 +181,10 @@ fn loading_finishes_before_any_reposition_commands_and_ramps_start_from_fresh_ob
         simulator.borrow_mut().time = duration(now);
         simulator.borrow_mut().clear_operations();
         runtime.pre_update().unwrap();
-        assert_eq!(
-            writes_to(&simulator, "L:A32NX_BOARDING_STARTED_BY_USR"),
-            now == 100.0
+        assert!(
+            write_operations(&simulator.borrow()).is_empty(),
+            "unexpected command while loading at {now}"
         );
-        assert_eq!(
-            writes_to(&simulator, "L:A32NX_REFUEL_STARTED_BY_USR"),
-            now == 100.0
-        );
-        if now != 100.0 {
-            assert!(
-                simulator
-                    .borrow()
-                    .operations
-                    .iter()
-                    .all(|op| !matches!(op, Operation::Write { .. })),
-                "loading demands and start flags must remain untouched while waiting"
-            );
-        }
-        for event in [
-            PLANE_ALTITUDE,
-            TRUE_AIRSPEED,
-            THROTTLE_EVENTS[0],
-            THROTTLE_EVENTS[1],
-            "K:AXIS_ELEV_TRIM_SET",
-            "K:FLAPS_2",
-            "K:GEAR_UP",
-        ]
-        .into_iter()
-        .chain(ATTITUDE_VARIABLES)
-        {
-            assert!(
-                !writes_to(&simulator, event),
-                "{event} written while loading at {now}"
-            );
-        }
-        assert_eq!(writes_to(&simulator, AIRCRAFT_READY), now == 100.0);
         assert_no_telemetry(&fixture);
     }
     for now in [135.0, 135.5] {
@@ -131,6 +254,7 @@ fn loading_without_reposition_enters_playback_when_the_actual_masses_are_ready()
     observations(&simulator, "L:A32NX_AIRFRAME_GW_CG_PERCENT_MAC", [25.0; 2]);
     runtime.pre_update().unwrap();
     simulator.borrow_mut().clear_operations();
+    start_loading(&mut runtime, &simulator, 60000.0, 23.94);
     runtime.pre_update().unwrap();
     assert_no_telemetry(&fixture);
     assert_eq!(last_write(&simulator.borrow(), AIRCRAFT_READY), 0.0);
@@ -177,14 +301,12 @@ fn loading_timeout_restores_ready_and_reports_the_unstarted_reposition_targets()
         observations(&simulator, variable, [value; 2]);
     }
     runtime.pre_update().unwrap();
-    for now in [100.0, 170.0] {
+    start_loading(&mut runtime, &simulator, 60000.0, 23.94);
+    for now in [100.1, 170.0] {
         simulator.borrow_mut().time = duration(now);
         simulator.borrow_mut().clear_operations();
         runtime.pre_update().unwrap();
-        assert_eq!(
-            writes_to(&simulator, "L:A32NX_BOARDING_STARTED_BY_USR"),
-            now == 100.0
-        );
+        assert!(!writes_to(&simulator, "L:A32NX_BOARDING_STARTED_BY_USR"));
         assert!(!writes_to(&simulator, PLANE_ALTITUDE));
         assert!(!writes_to(&simulator, TRUE_AIRSPEED));
         assert_no_telemetry(&fixture);
@@ -192,6 +314,11 @@ fn loading_timeout_restores_ready_and_reports_the_unstarted_reposition_targets()
     simulator.borrow_mut().time = duration(222.0);
     simulator.borrow_mut().clear_operations();
     let error = runtime.pre_update().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Waiting for actual mass and balance")
+    );
     assert!(matches!(error.downcast_ref::<InitialisationError>(),
         Some(InitialisationError::Timeout { timeout, pending, .. })
         if *timeout == duration(122.0) && pending == &["zfw", "pressure_altitude", "calibrated_airspeed"]));
@@ -245,6 +372,9 @@ fn fuel_burn_is_inhibited_once_through_stabilisation_and_restored_before_playbac
             simulator.borrow_mut().time = duration(100.0 + f64::from(tick) * 0.5);
             simulator.borrow_mut().clear_operations();
             runtime.pre_update().unwrap();
+            if tick == 0 {
+                payload_observations(&mut simulator.borrow_mut(), 60000.0, 23.94);
+            }
             let ops = &simulator.borrow().operations;
             if tick == 0 {
                 let freeze = ops

@@ -23,8 +23,12 @@ const INITIALISATION_TIMEOUT: Duration = Duration::from_secs(60);
 enum Stage {
     /// No simulator interfaces have been accessed.
     NotStarted,
-    /// The one-shot loading request has been submitted.
-    Loading,
+    /// Stations have been submitted. Wait for the aircraft's computed payload.
+    AwaitingPayload(A32nxLoading),
+    /// Recheck the confirmed payload just before issuing the two start requests.
+    StartLoading(A32nxLoading),
+    /// Both requests have been issued. Retain the targets for timeout diagnostics only.
+    Loading(A32nxLoading),
     /// Mass was confirmed on the previous update. Observe fresh ramp seeds.
     Loaded,
     /// Equipment and flight conditions must now settle together.
@@ -64,7 +68,23 @@ impl Aircraft for Setup {
         self.check_deadline(sim, now)?;
         let frame = match &mut self.stage {
             Stage::NotStarted => self.start(sim, now)?,
-            Stage::Loading => return self.wait_for_loading(sim),
+            Stage::AwaitingPayload(loading) => {
+                if loading.payload_confirmed(sim)? {
+                    println!("TESTPILOT: payload confirmed t={:.6} s", now.as_secs_f64());
+                    self.stage = Stage::StartLoading(*loading);
+                }
+                return Ok(Progress::Waiting);
+            }
+            Stage::StartLoading(loading) => {
+                if loading.payload_confirmed(sim)? {
+                    loading.start(sim)?;
+                    self.stage = Stage::Loading(*loading);
+                } else {
+                    self.stage = Stage::AwaitingPayload(*loading);
+                }
+                return Ok(Progress::Waiting);
+            }
+            Stage::Loading(_) => return self.wait_for_loading(sim, now),
             Stage::Loaded => {
                 self.stage = Stage::Active(Phase::Repositioning);
                 self.flight.prepare(sim, now, &mut self.equipment)?
@@ -72,8 +92,8 @@ impl Aircraft for Setup {
             Stage::Active(phase) => self.flight.observe(sim, now, phase, &mut self.equipment)?,
         };
         let Stage::Active(phase) = &mut self.stage else {
-            // The first observations set the deadline even when loading is required.
-            return self.wait_for_loading(sim);
+            // Payload submission uses the first flight observations only for the deadline.
+            return Ok(Progress::Waiting);
         };
         self.flight
             .submit(sim, phase, &frame, &self.equipment, &mut self.overrides)?;
@@ -135,8 +155,9 @@ impl Setup {
             .map_err(|_| InitialisationError::InvalidInitialisationDuration { seconds })?;
         if let Some(loading) = loading {
             self.overrides.inhibit_for_loading(sim)?;
-            loading.submit(sim)?;
-            self.stage = Stage::Loading;
+            loading.submit_payload(sim)?;
+            println!("TESTPILOT: payload submitted t={:.6} s", now.as_secs_f64());
+            self.stage = Stage::AwaitingPayload(loading);
         } else {
             self.overrides.inhibit(sim)?;
             self.stage = Stage::Active(Phase::Repositioning);
@@ -148,11 +169,13 @@ impl Setup {
     fn wait_for_loading(
         &mut self,
         sim: &mut dyn Simulator,
+        now: Duration,
     ) -> Result<Progress, InitialisationError> {
         if let Some(target) = self.targets.mass_balance {
             self.mass.observe(sim, target)?;
         }
         if self.mass.is_ready() {
+            println!("TESTPILOT: loading complete t={:.6} s", now.as_secs_f64());
             self.stage = Stage::Loaded;
         }
         Ok(self.progress())
@@ -205,6 +228,25 @@ impl Setup {
     /// Fresh diagnostic reads never issue commands or replace the timeout.
     fn timeout_diagnostics(&self, sim: &mut dyn Simulator) -> String {
         let mut output = String::new();
+        match &self.stage {
+            Stage::AwaitingPayload(loading) => {
+                output.push_str(
+                    "\n  Waiting for payload confirmation before boarding and refuelling.",
+                );
+                loading.describe_payload(sim, &mut output);
+            }
+            Stage::StartLoading(loading) => {
+                output.push_str("\n  Payload confirmed on the previous update. Boarding and refuelling have not started.");
+                loading.describe_payload(sim, &mut output);
+            }
+            Stage::Loading(loading) => {
+                output.push_str(
+                    "\n  Boarding and refuelling requested. Waiting for actual mass and balance.",
+                );
+                loading.describe_payload(sim, &mut output);
+            }
+            _ => {}
+        }
         if let Some(mass) = self.targets.mass_balance {
             loading::describe(sim, mass, &mut output);
         }
@@ -250,10 +292,7 @@ mod tests {
             ] {
                 sim.queue_reads(variable, [value; 3]);
             }
-            assert_eq!(
-                setup.update(&mut sim, Duration::ZERO).unwrap(),
-                Progress::Waiting
-            );
+            finish_loading(&mut setup, &mut sim, targets);
             assert!(!sim.writes_to(TRUE_AIRSPEED));
             if start_flight {
                 assert_eq!(
@@ -746,6 +785,14 @@ mod tests {
             initialiser.update(simulator, Duration::ZERO).unwrap(),
             Progress::Waiting
         );
+        payload_observations(simulator, mass.zfw, 23.94);
+        for time in [0.01, 0.02, 0.03] {
+            assert_eq!(
+                initialiser.update(simulator, duration(time)).unwrap(),
+                Progress::Waiting
+            );
+        }
+        assert!(matches!(initialiser.stage, Stage::Loaded));
     }
 
     #[test]

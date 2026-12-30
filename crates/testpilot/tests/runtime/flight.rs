@@ -97,6 +97,7 @@ fn pitch_approach_fixture(rate: f64) -> (Fixture, Runtime, SimulatorHandle) {
     observations(&simulator, CALIBRATED_AIRSPEED, [133.0; 48]);
     observations(&simulator, PITCH, [-0.2; 24]);
     runtime.pre_update().unwrap();
+    start_loading(&mut runtime, &simulator, 50388.0, 38.30);
     runtime.pre_update().unwrap();
     assert!(!writes_to(&simulator, PLANE_ALTITUDE));
 
