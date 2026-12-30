@@ -43,17 +43,17 @@ jobs:
         run: cargo test --workspace --locked
 
   installer:
-    name: Installer (${{ matrix.shell }})
+    name: Installer
     runs-on: windows-latest
     permissions:
         contents: read
-    strategy:
-        matrix:
-            shell: [powershell, pwsh]
     steps:
       - uses: actions/checkout@v7
-      - name: Test simulator discovery and replay installation
-        shell: ${{ matrix.shell }}
+      - name: Test simulator discovery and replay installation (Windows PowerShell)
+        shell: powershell
+        run: .\scripts\test-install.ps1
+      - name: Test simulator discovery and replay installation (PowerShell Core)
+        shell: pwsh
         run: .\scripts\test-install.ps1
 
   wasm:
