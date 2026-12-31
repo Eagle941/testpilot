@@ -42,6 +42,20 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --locked
 
+  installer:
+    name: Installer
+    runs-on: windows-latest
+    permissions:
+        contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test simulator discovery and replay installation (Windows PowerShell)
+        shell: powershell
+        run: .\scripts\test-install.ps1
+      - name: Test simulator discovery and replay installation (PowerShell Core)
+        shell: pwsh
+        run: .\scripts\test-install.ps1
+
   wasm:
     name: MSFS WASM build
     runs-on: ubuntu-latest
@@ -63,44 +77,15 @@ jobs:
             key: msfs-wasm-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'scripts/dev-env/run.sh', 'scripts/build-wasm.sh') }}
             restore-keys: |
                 msfs-wasm-${{ runner.os }}-
-      # - name: Run WASM Clippy
-      #   run: cargo clippy --locked --target wasm32-wasip1 --all-features -- -D warnings
+      - name: Run WASM Clippyqq
+        run: sh scripts/dev-env/run.sh cargo clippy --workspace --locked --release --target wasm32-wasip1 --all-features -- -D warnings
       - name: Build packaged WASM module
         run: sh scripts/dev-env/run.sh ./scripts/build-wasm.sh
+      - name: Test packaged gauge with simulated MSFS imports
+        run: sh scripts/dev-env/run.sh node --test crates/testpilot-msfs/tests/wasm.mjs
       - name: Upload WASM artifact
         uses: actions/upload-artifact@v7
         with:
             name: testpilot-msfs-wasm
             path: target/wasm32-wasip1/release/testpilot-msfs.wasm
-            if-no-files-found: error
-
-  hot_path_benchmark:
-    name: Criterion Benchmarks
-    runs-on: ubuntu-latest
-    permissions:
-        contents: read
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-      - name: Cache Rust build data
-        uses: Swatinem/rust-cache@v2
-        with:
-            shared-key: "criterion-cache"
-            cache-all-crates: "true"
-            cache-directories: |
-                ~/.cargo/registry/index/
-                ~/.cargo/registry/cache/
-                ~/.cargo/git/db/
-                target/
-      - name: Install Rust
-        run: |
-            curl https://sh.rustup.rs -sSf | sh -s -- -y --default-toolchain 1.93.0 --no-update-default-toolchain
-            . "$HOME/.cargo/env"
-      - name: Run benchmarks
-        run: cargo bench --locked -p testpilot --bench hot_path
-      - name: Upload benchmark outputs
-        uses: actions/upload-artifact@v7
-        with:
-            name: hot-path-benchmark-${{ github.sha }}
-            path: target/criterion
             if-no-files-found: error

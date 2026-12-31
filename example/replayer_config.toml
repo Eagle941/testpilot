@@ -1,15 +1,13 @@
 format_version = 1
 input_file = "scenario.csv"
 
-# Optional initialisation: zfw/gw/gwcg must be all present or all absent.
-# ths is independently optional; ths-only and mass/balance-only runs are valid.
-# Detected A32NX aircraft apply these and wait for readiness; unsupported or
-# unidentified aircraft skip initialisation and start replay.
+# Optional A32NX initial flight conditions.
 # [initialisation]
-# zfw = 60000.0 # kg
-# gw = 65000.0  # kg
-# gwcg = 25.0  # percent MAC
-# ths = 1.0    # optional degrees, -4 to 13.5 inclusive
+# geometric_height = 10000.0 # feet above ground; readiness within 10 ft
+# pressure_altitude = 10000.0 # alternative to geometric_height
+# calibrated_airspeed = 250.0 # knots; readiness within 1 kt
+# pitch = 2.1 # degrees, positive nose up
+# vertical_speed = 0.0 # feet per minute, positive climb; alternative to pitch
 
 [inject.0]
 name = "sidestick_pitch_position"
@@ -22,6 +20,20 @@ name = "sidestick_roll_position"
 variable = "K:AXIS_AILERONS_SET"
 source_range = [-25.0, 25.0]
 simulator_range = [-16383.0, 16384.0]
+
+# Wind components in m/s, positive towards north, east and down.
+# A negative wind_down value represents an updraft.
+[inject.2]
+name = "wind_north"
+variable = "WIND:X"
+
+[inject.3]
+name = "wind_east"
+variable = "WIND:Y"
+
+[inject.4]
+name = "wind_down"
+variable = "WIND:Z"
 
 [record.0]
 name = "pitch"

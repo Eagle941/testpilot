@@ -17,5 +17,6 @@ rustflags = [
   "-Clink-arg=--export=mallinfo",
   "-Clink-arg=--export=mchunkit_begin",
   "-Clink-arg=--export=mchunkit_next",
-  "-Clink-arg=--export=get_pages_state"
+  "-Clink-arg=--export=get_pages_state",
+  "-Clink-arg=--export=process_atmosphere_points_callback"
 ]

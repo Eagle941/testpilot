@@ -1,12 +1,14 @@
-//! Pure A32NX loading model and bounded payload solver.
+//! A32NX loading model, bounded payload solver and simulator submission.
 
-use testpilot_core::config::InitialisationConfig;
-use testpilot_core::error::InitialisationError;
+use crate::InitialisationError;
+use crate::configuration::{describe_deviation, read_native, within};
+use testpilot_config::MassBalance;
+use testpilot_core::Simulator;
 
 /// Assumed body mass of one passenger, in kilograms.
-pub(super) const PAX_WEIGHT_KG: f64 = 84.0;
+const PAX_WEIGHT_KG: f64 = 84.0;
 /// Minimum baggage mass per passenger, in kilograms.
-pub(super) const BAG_WEIGHT_KG: f64 = 20.0;
+const BAG_WEIGHT_KG: f64 = 20.0;
 /// Empty aircraft mass, in kilograms.
 const EMPTY_KG: f64 = 42500.0;
 /// Empty aircraft longitudinal arm, in feet.
@@ -42,50 +44,131 @@ const CARGO_ARMS: [f64; 4] = [17.3, -24.1, -34.1, -42.4];
 /// Longitudinal arms of left/right auxiliary, left/right main and centre fuel tanks, in feet.
 const FUEL_ARMS: [f64; 5] = [-16.9, -16.9, -8.0, -8.0, -4.5];
 
-/// Native LVAR values, calculated before any loading writes are performed.
+/// Inclusive ZFW and GW acceptance tolerance in kilograms.
+const MASS_TOLERANCE: f64 = 100.0;
+/// Inclusive gross-weight CG acceptance tolerance in percent MAC.
+const CG_TOLERANCE: f64 = 0.01;
+/// A native mass or balance observation, shared by readiness and timeout reporting.
+struct MassCheck {
+    /// Name from the configuration.
+    field: &'static str,
+    /// Native A32NX readback.
+    variable: &'static str,
+    /// Requested value in native units.
+    target: f64,
+    /// Inclusive distance from the target.
+    tolerance: f64,
+    /// Display unit in timeout diagnostics.
+    unit: &'static str,
+}
+
+/// Each update reads current values, including when producing timeout diagnostics.
+fn mass_checks(mass: MassBalance) -> [MassCheck; 3] {
+    [
+        MassCheck {
+            field: "zfw",
+            variable: "L:A32NX_AIRFRAME_ZFW",
+            target: mass.zfw,
+            tolerance: MASS_TOLERANCE,
+            unit: "kg",
+        },
+        MassCheck {
+            field: "gw",
+            variable: "L:A32NX_AIRFRAME_GW",
+            target: mass.gw,
+            tolerance: MASS_TOLERANCE,
+            unit: "kg",
+        },
+        MassCheck {
+            field: "gwcg",
+            variable: "L:A32NX_AIRFRAME_GW_CG_PERCENT_MAC",
+            target: mass.gwcg,
+            tolerance: CG_TOLERANCE,
+            unit: "% MAC",
+        },
+    ]
+}
+
+/// Each configured mass or balance value is checked independently every frame.
+#[derive(Debug)]
+pub struct Readiness {
+    /// In the same order as the native mass checks.
+    pending: [bool; 3],
+}
+
+impl Readiness {
+    /// Unconfigured mass and balance never block another group.
+    pub fn new(target: Option<MassBalance>) -> Self {
+        Self {
+            pending: [target.is_some(); 3],
+        }
+    }
+
+    /// Read every value even if an earlier one has not settled.
+    pub fn observe(
+        &mut self,
+        simulator: &mut dyn Simulator,
+        mass: MassBalance,
+    ) -> Result<(), InitialisationError> {
+        for (pending, check) in self.pending.iter_mut().zip(mass_checks(mass)) {
+            *pending = !within(
+                read_native(simulator, check.variable)?,
+                check.target,
+                check.tolerance,
+            );
+        }
+        Ok(())
+    }
+
+    /// All three measurements must agree in the same frame.
+    pub fn is_ready(&self) -> bool {
+        !self.pending.contains(&true)
+    }
+
+    /// Preserve the file order in timeout reports.
+    pub fn append_pending(&self, mass: MassBalance, fields: &mut Vec<&'static str>) {
+        for (pending, check) in self.pending.into_iter().zip(mass_checks(mass)) {
+            if pending {
+                fields.push(check.field);
+            }
+        }
+    }
+}
+
+/// Include fresh measurements or read errors at the deadline.
+pub fn describe(simulator: &mut dyn Simulator, mass: MassBalance, output: &mut String) {
+    for check in mass_checks(mass) {
+        describe_deviation(
+            output,
+            check.field,
+            check.target,
+            read_native(simulator, check.variable),
+            check.tolerance,
+            check.unit,
+        );
+    }
+}
+
+/// One solved load, retained until the aircraft confirms the payload.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct A32nxLoading {
-    /// Desired occupied-seat bitmask for cabin A.
-    pub(super) pax_a: f64,
-    /// Desired occupied-seat bitmask for cabin B.
-    pub(super) pax_b: f64,
-    /// Desired occupied-seat bitmask for cabin C.
-    pub(super) pax_c: f64,
-    /// Desired occupied-seat bitmask for cabin D.
-    pub(super) pax_d: f64,
-    /// Desired forward baggage container mass, in kilograms.
-    pub(super) cargo_fwd_baggage_container: f64,
-    /// Desired aft container mass, in kilograms.
-    pub(super) cargo_aft_container: f64,
-    /// Desired aft baggage mass, in kilograms.
-    pub(super) cargo_aft_baggage: f64,
-    /// Desired aft bulk hold mass, in kilograms.
-    pub(super) cargo_aft_bulk_loose: f64,
-    /// Desired left auxiliary tank fuel, in gallons.
-    pub(super) fuel_left_aux: f64,
-    /// Desired right auxiliary tank fuel, in gallons.
-    pub(super) fuel_right_aux: f64,
-    /// Desired left main tank fuel, in gallons.
-    pub(super) fuel_left_main: f64,
-    /// Desired right main tank fuel, in gallons.
-    pub(super) fuel_right_main: f64,
-    /// Desired centre tank fuel, in gallons.
-    pub(super) fuel_center: f64,
-    /// Desired combined fuel quantity, in gallons.
-    pub(super) fuel_total: f64,
-    /// Desired fuel quantity as a percentage of combined tank capacity.
-    pub(super) fuel_percent: f64,
+pub struct A32nxLoading {
+    /// Occupied-seat bitmasks in cabin order A through D.
+    passenger_masks: [f64; 4],
+    /// Hold loads in the same order as CARGO_ARMS.
+    cargo_kg: [f64; 4],
+    /// Tank quantities in the same order as FUEL_ARMS.
+    fuel_gallons: [f64; 5],
+    /// Expected zero-fuel weight in kg, before aircraft rounding.
+    zfw: f64,
+    /// Expected zero-fuel CG in percent MAC, independent of current fuel.
+    zfw_cg: f64,
 }
 
 impl A32nxLoading {
     /// Reduced `calculate`: GW fixes fuel; its moment fixes the required payload moment.
-    pub(super) fn from_targets(targets: InitialisationConfig) -> Result<Self, InitialisationError> {
+    pub fn prepare(targets: MassBalance) -> Result<Self, InitialisationError> {
         let invalid = |reason| InitialisationError::InvalidLoadingTargets { targets, reason };
-        let (Some(zfw), Some(gw), Some(gwcg)) = (targets.zfw, targets.gw, targets.gwcg) else {
-            return Err(invalid(
-                "ZFW, GW and GWCG must all be supplied for aircraft loading",
-            ));
-        };
+        let MassBalance { zfw, gw, gwcg } = targets;
         if ![zfw, gw, gwcg].into_iter().all(f64::is_finite) {
             return Err(invalid("all inputs must be finite"));
         }
@@ -101,48 +184,121 @@ impl A32nxLoading {
 
         let fuel = Self::fuel_distribution(gw - zfw);
         let gross_moment = gw * (LEMAC_FT - MAC_FT * gwcg / 100.0);
-        let payload_moment = gross_moment
-            - Self::moment(&fuel, &FUEL_ARMS) * KG_PER_GALLON
-            - EMPTY_KG * EMPTY_ARM_FT;
+        let zero_fuel_moment = gross_moment - Self::moment(&fuel, &FUEL_ARMS) * KG_PER_GALLON;
+        let payload_moment = zero_fuel_moment - EMPTY_KG * EMPTY_ARM_FT;
         if !payload_moment.is_finite() {
             return Err(invalid(
                 "CG is outside the numeric range of the aircraft model",
             ));
         }
         let (counts, cargo) = Self::solve_payload(zfw - EMPTY_KG, payload_moment)
-            .ok_or(InitialisationError::UnreachableLoading { targets })?;
-        let [pax_a, pax_b, pax_c, pax_d] = counts.map(Self::seat_mask);
-        let [
-            cargo_fwd_baggage_container,
-            cargo_aft_container,
-            cargo_aft_baggage,
-            cargo_aft_bulk_loose,
-        ] = cargo;
-        let [
-            fuel_left_aux,
-            fuel_right_aux,
-            fuel_left_main,
-            fuel_right_main,
-            fuel_center,
-        ] = fuel;
-        let fuel_total = fuel.iter().sum();
+            .ok_or_else(|| InitialisationError::UnreachableLoading { targets })?;
         Ok(Self {
-            pax_a,
-            pax_b,
-            pax_c,
-            pax_d,
-            cargo_fwd_baggage_container,
-            cargo_aft_container,
-            cargo_aft_baggage,
-            cargo_aft_bulk_loose,
-            fuel_left_aux,
-            fuel_right_aux,
-            fuel_left_main,
-            fuel_right_main,
-            fuel_center,
-            fuel_total,
-            fuel_percent: fuel_total / MAX_FUEL_GALLONS * 100.0,
+            passenger_masks: counts.map(Self::seat_mask),
+            cargo_kg: cargo,
+            fuel_gallons: fuel,
+            zfw,
+            zfw_cg: (LEMAC_FT - zero_fuel_moment / zfw) * 100.0 / MAC_FT,
         })
+    }
+
+    /// The same native FLOAT64 values are written once and checked before boarding.
+    fn payload_targets(&self) -> [(&'static str, f64); 10] {
+        let [a, b, c, d] = self.passenger_masks;
+        let [forward, container, baggage, bulk] = self.cargo_kg;
+        [
+            ("L:A32NX_WB_PER_PAX_WEIGHT", PAX_WEIGHT_KG),
+            ("L:A32NX_WB_PER_BAG_WEIGHT", BAG_WEIGHT_KG),
+            ("L:A32NX_PAX_A_DESIRED", a),
+            ("L:A32NX_PAX_B_DESIRED", b),
+            ("L:A32NX_PAX_C_DESIRED", c),
+            ("L:A32NX_PAX_D_DESIRED", d),
+            ("L:A32NX_CARGO_FWD_BAGGAGE_CONTAINER_DESIRED", forward),
+            ("L:A32NX_CARGO_AFT_CONTAINER_DESIRED", container),
+            ("L:A32NX_CARGO_AFT_BAGGAGE_DESIRED", baggage),
+            ("L:A32NX_CARGO_AFT_BULK_LOOSE_DESIRED", bulk),
+        ]
+    }
+
+    /// Leave fuel, rates and start flags untouched until the aircraft agrees.
+    pub fn submit_payload(&self, simulator: &mut dyn Simulator) -> Result<(), InitialisationError> {
+        for (variable, value) in self.payload_targets() {
+            simulator
+                .write(variable, value, None)
+                .map_err(InitialisationError::Submit)?;
+        }
+        Ok(())
+    }
+
+    /// A32NX c395c8c05 computes desired gross CG with the fuel already aboard.
+    /// Its airframe publishes desired ZFW to 1 kg and ZFW CG to 0.01% MAC.
+    fn payload_checks(&self) -> impl Iterator<Item = (&'static str, f64)> {
+        [
+            ("L:A32NX_AIRFRAME_ZFW_DESIRED", self.zfw.round()),
+            (
+                "L:A32NX_AIRFRAME_ZFW_CG_PERCENT_MAC_DESIRED",
+                (self.zfw_cg * 100.0).round() / 100.0,
+            ),
+        ]
+        .into_iter()
+        .chain(self.payload_targets())
+    }
+
+    /// Read every expectation afresh. A missing LVAR can still appear before the deadline.
+    pub fn payload_confirmed(
+        &self,
+        simulator: &mut dyn Simulator,
+    ) -> Result<bool, InitialisationError> {
+        for (variable, expected) in self.payload_checks() {
+            match read_native(simulator, variable) {
+                Ok(actual) if actual == expected => {}
+                Ok(_) | Err(InitialisationError::MissingInterface { .. }) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Report all missing or overwritten targets without losing full-width seat masks.
+    pub fn describe_payload(&self, simulator: &mut dyn Simulator, output: &mut String) {
+        for (variable, expected) in self.payload_checks() {
+            match read_native(simulator, variable) {
+                Ok(actual) if actual == expected => {}
+                Ok(actual) => output.push_str(&format!(
+                    "\n  {variable}: expected={expected}, observed={actual}"
+                )),
+                Err(error) => output.push_str(&format!(
+                    "\n  {variable}: expected={expected}, readback unavailable: {error}"
+                )),
+            }
+        }
+    }
+
+    /// Set every fuel target and both rates before either start flag.
+    pub fn start(&self, simulator: &mut dyn Simulator) -> Result<(), InitialisationError> {
+        let [left_aux, right_aux, left_main, right_main, center] = self.fuel_gallons;
+        let total: f64 = self.fuel_gallons.iter().sum();
+        for (variable, value) in [
+            ("L:A32NX_FUEL_LEFT_AUX_DESIRED", left_aux),
+            ("L:A32NX_FUEL_RIGHT_AUX_DESIRED", right_aux),
+            ("L:A32NX_FUEL_LEFT_MAIN_DESIRED", left_main),
+            ("L:A32NX_FUEL_RIGHT_MAIN_DESIRED", right_main),
+            ("L:A32NX_FUEL_CENTER_DESIRED", center),
+            ("L:A32NX_FUEL_TOTAL_DESIRED", total),
+            (
+                "L:A32NX_FUEL_DESIRED_PERCENT",
+                total / MAX_FUEL_GALLONS * 100.0,
+            ),
+            ("L:A32NX_BOARDING_RATE", 0.0),
+            ("L:A32NX_EFB_REFUEL_RATE_SETTING", 2.0),
+            ("L:A32NX_BOARDING_STARTED_BY_USR", 1.0),
+            ("L:A32NX_REFUEL_STARTED_BY_USR", 1.0),
+        ] {
+            simulator
+                .write(variable, value, None)
+                .map_err(InitialisationError::Submit)?;
+        }
+        Ok(())
     }
 
     /// Allocates fuel to auxiliary, main and then centre tanks, returning gallons per tank.
@@ -309,9 +465,12 @@ impl A32nxLoading {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::*;
+    use std::time::Duration;
+    use testpilot_core::AdapterError;
 
     // Forward fixtures independently reconstruct mass and CG from physical loads.
-    fn targets(counts: [u32; 4], cargo: [f64; 4], fuel: [f64; 5]) -> InitialisationConfig {
+    fn targets(counts: [u32; 4], cargo: [f64; 4], fuel: [f64; 5]) -> MassBalance {
         let zfw = 42500.0 + counts.iter().sum::<u32>() as f64 * 84.0 + cargo.iter().sum::<f64>();
         let payload_moment = counts
             .iter()
@@ -330,49 +489,25 @@ mod tests {
             .map(|(volume, arm)| volume * 3.039075693483925 * arm)
             .sum::<f64>();
         let gwcg = (-5.383 - (-400350.0 + payload_moment + fuel_moment) / gw) * 100.0 / 13.464;
-        InitialisationConfig {
-            zfw: Some(zfw),
-            gw: Some(gw),
-            gwcg: Some(gwcg),
-            ths: None,
-        }
+        MassBalance { zfw, gw, gwcg }
     }
 
     fn counts(load: &A32nxLoading) -> [u32; 4] {
-        [load.pax_a, load.pax_b, load.pax_c, load.pax_d].map(|mask| (mask as u64).count_ones())
-    }
-
-    fn cargo(load: &A32nxLoading) -> [f64; 4] {
-        [
-            load.cargo_fwd_baggage_container,
-            load.cargo_aft_container,
-            load.cargo_aft_baggage,
-            load.cargo_aft_bulk_loose,
-        ]
-    }
-
-    fn fuel(load: &A32nxLoading) -> [f64; 5] {
-        [
-            load.fuel_left_aux,
-            load.fuel_right_aux,
-            load.fuel_left_main,
-            load.fuel_right_main,
-            load.fuel_center,
-        ]
+        load.passenger_masks.map(|mask| (mask as u64).count_ones())
     }
 
     fn close(actual: f64, expected: f64) {
         assert!((actual - expected).abs() < 1e-7, "{actual} != {expected}");
     }
 
-    fn verify(load: &A32nxLoading, requested: InitialisationConfig) {
+    fn verify(load: &A32nxLoading, requested: MassBalance) {
         let counts = counts(load);
-        let cargo = cargo(load);
-        let fuel = fuel(load);
+        let cargo = load.cargo_kg;
+        let fuel = load.fuel_gallons;
         let actual = targets(counts, cargo, fuel);
-        close(actual.zfw.unwrap(), requested.zfw.unwrap());
-        close(actual.gw.unwrap(), requested.gw.unwrap());
-        close(actual.gwcg.unwrap(), requested.gwcg.unwrap());
+        close(actual.zfw, requested.zfw);
+        close(actual.gw, requested.gw);
+        close(actual.gwcg, requested.gwcg);
         assert!(cargo.iter().sum::<f64>() + 1e-7 >= counts.iter().sum::<u32>() as f64 * 20.0);
         for (n, capacity) in counts.into_iter().zip([36, 42, 48, 48]) {
             assert!(n <= capacity);
@@ -384,30 +519,28 @@ mod tests {
         {
             assert!(value.is_finite() && (0.0..=capacity + 1e-7).contains(&value));
         }
-        close(load.fuel_total, fuel.iter().sum());
-        close(load.fuel_percent, load.fuel_total / 6267.0 * 100.0);
+        close(load.zfw, actual.zfw);
+        close(load.zfw_cg, targets(counts, cargo, [0.0; 5]).gwcg);
     }
 
     #[test]
     fn matches_python_calculator_examples_and_is_deterministic() {
         for (requested, expected_counts, expected_cargo, main) in [
             (
-                InitialisationConfig {
-                    zfw: Some(50000.0),
-                    gw: Some(56000.0),
-                    gwcg: Some(30.5),
-                    ths: None,
+                MassBalance {
+                    zfw: 50000.0,
+                    gw: 56000.0,
+                    gwcg: 30.5,
                 },
                 [14, 18, 20, 20],
                 [873.6258759536895, 0.0, 0.0, 578.3741240463105],
                 759.1422440817427,
             ),
             (
-                InitialisationConfig {
-                    zfw: Some(60000.0),
-                    gw: Some(65000.0),
-                    gwcg: Some(25.0),
-                    ths: None,
+                MassBalance {
+                    zfw: 60000.0,
+                    gw: 65000.0,
+                    gwcg: 25.0,
                 },
                 [32, 42, 47, 47],
                 [
@@ -419,16 +552,20 @@ mod tests {
                 594.6185367347856,
             ),
         ] {
-            let load = A32nxLoading::from_targets(requested).unwrap();
+            let load = A32nxLoading::prepare(requested).unwrap();
             assert_eq!(counts(&load), expected_counts);
-            for (actual, expected) in cargo(&load).into_iter().zip(expected_cargo) {
+            for (actual, expected) in load.cargo_kg.into_iter().zip(expected_cargo) {
                 close(actual, expected);
             }
-            for (actual, expected) in fuel(&load).into_iter().zip([228.0, 228.0, main, main, 0.0]) {
+            for (actual, expected) in load
+                .fuel_gallons
+                .into_iter()
+                .zip([228.0, 228.0, main, main, 0.0])
+            {
                 close(actual, expected);
             }
             verify(&load, requested);
-            assert_eq!(load, A32nxLoading::from_targets(requested).unwrap());
+            assert_eq!(load, A32nxLoading::prepare(requested).unwrap());
         }
     }
 
@@ -452,9 +589,9 @@ mod tests {
                 [400.0, 500.0, 300.0, 300.0],
                 expected_fuel,
             );
-            let load = A32nxLoading::from_targets(requested).unwrap();
+            let load = A32nxLoading::prepare(requested).unwrap();
             verify(&load, requested);
-            for (actual, expected) in fuel(&load).into_iter().zip(expected_fuel) {
+            for (actual, expected) in load.fuel_gallons.into_iter().zip(expected_fuel) {
                 close(actual, expected);
             }
         }
@@ -475,15 +612,107 @@ mod tests {
             ),
         ] {
             let requested = targets(pax, cargo, [0.0; 5]);
-            let load = A32nxLoading::from_targets(requested).unwrap();
+            let load = A32nxLoading::prepare(requested).unwrap();
             verify(&load, requested);
             assert_eq!(counts(&load), expected_counts);
         }
         let mut requested = targets([36, 42, 48, 48], [2400.0, 2400.0, 1500.0, 884.0], [0.0; 5]);
-        let fuel = A32nxLoading::fuel_distribution(79000.0 - requested.zfw.unwrap());
+        let fuel = A32nxLoading::fuel_distribution(79000.0 - requested.zfw);
         requested = targets([36, 42, 48, 48], [2400.0, 2400.0, 1500.0, 884.0], fuel);
-        close(requested.gw.unwrap(), 79000.0);
-        verify(&A32nxLoading::from_targets(requested).unwrap(), requested);
+        close(requested.gw, 79000.0);
+        verify(&A32nxLoading::prepare(requested).unwrap(), requested);
+    }
+
+    #[test]
+    fn reported_99_passenger_load_has_a_distinct_zero_fuel_cg() {
+        let requested = MassBalance {
+            zfw: 52814.0,
+            gw: 55347.0,
+            gwcg: 40.0,
+        };
+        let load = A32nxLoading::prepare(requested).unwrap();
+        verify(&load, requested);
+        assert_eq!(counts(&load), [20, 24, 27, 28]);
+        close(load.cargo_kg.iter().sum(), 1998.0);
+        close(
+            load.fuel_gallons.iter().sum::<f64>() * KG_PER_GALLON,
+            2533.0,
+        );
+        close(load.zfw_cg, 39.25172084619571);
+        let mut sim = FakeSimulator::new(Duration::ZERO);
+        load.submit_payload(&mut sim).unwrap();
+        payload_observations(&mut sim, 52814.0, 39.25);
+        sim.clear_operations();
+        assert!(load.payload_confirmed(&mut sim).unwrap());
+        assert_eq!(sim.operations.len(), 12);
+        assert!(
+            sim.operations
+                .iter()
+                .all(|op| matches!(op, Operation::Read { unit: None, .. }))
+        );
+    }
+
+    #[test]
+    fn confirmation_requires_both_airframe_outputs_and_every_payload_input() {
+        let load = A32nxLoading::prepare(TARGETS.mass_balance.unwrap()).unwrap();
+        let mut sim = FakeSimulator::new(Duration::ZERO);
+        load.submit_payload(&mut sim).unwrap();
+        for (variable, observed) in [
+            ("L:A32NX_AIRFRAME_ZFW_DESIRED", 59999.0),
+            ("L:A32NX_AIRFRAME_ZFW_CG_PERCENT_MAC_DESIRED", 23.93),
+            ("L:A32NX_WB_PER_PAX_WEIGHT", 0.0),
+            ("L:A32NX_WB_PER_BAG_WEIGHT", 19.0),
+            ("L:A32NX_PAX_A_DESIRED", 0.0),
+            ("L:A32NX_PAX_B_DESIRED", 0.0),
+            ("L:A32NX_PAX_C_DESIRED", 0.0),
+            ("L:A32NX_PAX_D_DESIRED", 0.0),
+            ("L:A32NX_CARGO_FWD_BAGGAGE_CONTAINER_DESIRED", 2863.0),
+            ("L:A32NX_CARGO_AFT_CONTAINER_DESIRED", 1.0),
+            ("L:A32NX_CARGO_AFT_BAGGAGE_DESIRED", 293.0),
+            ("L:A32NX_CARGO_AFT_BULK_LOOSE_DESIRED", 232.0),
+        ] {
+            payload_observations(&mut sim, 60000.0, 23.94);
+            sim.set_reads(variable, [observed]);
+            assert!(!load.payload_confirmed(&mut sim).unwrap(), "{variable}");
+        }
+    }
+
+    #[test]
+    fn confirmation_waits_for_missing_variables_but_rejects_invalid_samples() {
+        let load = A32nxLoading::prepare(TARGETS.mass_balance.unwrap()).unwrap();
+        let mut sim = FakeSimulator::new(Duration::ZERO);
+        assert!(!load.payload_confirmed(&mut sim).unwrap());
+        sim.set_reads("L:A32NX_AIRFRAME_ZFW_DESIRED", [f64::NAN]);
+        assert!(matches!(
+            load.payload_confirmed(&mut sim),
+            Err(InitialisationError::Readback(
+                AdapterError::NonFiniteRead { .. }
+            ))
+        ));
+        assert!(write_operations(&sim).is_empty());
+    }
+
+    #[test]
+    fn reported_loading_demand_includes_the_missing_165_passengers() {
+        let requested = MassBalance {
+            zfw: 59745.0,
+            gw: 67624.0,
+            gwcg: 29.99,
+        };
+        let load = A32nxLoading::prepare(requested).unwrap();
+        assert_eq!(counts(&load).iter().sum::<u32>(), 165);
+        assert!(
+            load.passenger_masks
+                .into_iter()
+                .all(|mask| mask > i32::MAX as f64)
+        );
+        close(load.cargo_kg.iter().sum(), 3385.0);
+        let fuel_kg = load.fuel_gallons.iter().sum::<f64>() * KG_PER_GALLON;
+        close(fuel_kg, 7879.0);
+        // The reported weights are the solved cargo and fuel with zero passengers.
+        close(EMPTY_KG + load.cargo_kg.iter().sum::<f64>(), 45885.0);
+        close(45885.0 + fuel_kg, 53764.0);
+        verify(&load, requested);
     }
 
     #[test]
@@ -504,36 +733,35 @@ mod tests {
 
     #[test]
     fn rejects_invalid_and_unreachable_targets() {
-        let base = InitialisationConfig {
-            zfw: Some(50000.0),
-            gw: Some(56000.0),
-            gwcg: Some(30.5),
-            ths: None,
+        let base = MassBalance {
+            zfw: 50000.0,
+            gw: 56000.0,
+            gwcg: 30.5,
         };
         for requested in [
-            InitialisationConfig {
-                zfw: Some(42499.0),
+            MassBalance {
+                zfw: 42499.0,
                 ..base
             },
-            InitialisationConfig {
-                zfw: Some(64301.0),
-                gw: Some(65000.0),
+            MassBalance {
+                zfw: 64301.0,
+                gw: 65000.0,
                 ..base
             },
-            InitialisationConfig {
-                gw: Some(49999.0),
+            MassBalance {
+                gw: 49999.0,
                 ..base
             },
-            InitialisationConfig {
-                gw: Some(79001.0),
+            MassBalance {
+                gw: 79001.0,
                 ..base
             },
-            InitialisationConfig {
-                gw: Some(70000.0),
+            MassBalance {
+                gw: 70000.0,
                 ..base
             },
-            InitialisationConfig {
-                gwcg: Some(f64::MAX),
+            MassBalance {
+                gwcg: f64::MAX,
                 ..base
             },
         ]
@@ -543,46 +771,193 @@ mod tests {
                 .into_iter()
                 .flat_map(|value| {
                     [
-                        InitialisationConfig {
-                            zfw: Some(value),
-                            ..base
-                        },
-                        InitialisationConfig {
-                            gw: Some(value),
-                            ..base
-                        },
-                        InitialisationConfig {
-                            gwcg: Some(value),
+                        MassBalance { zfw: value, ..base },
+                        MassBalance { gw: value, ..base },
+                        MassBalance {
+                            gwcg: value,
                             ..base
                         },
                     ]
                 }),
         ) {
             assert!(matches!(
-                A32nxLoading::from_targets(requested),
+                A32nxLoading::prepare(requested),
                 Err(InitialisationError::InvalidLoadingTargets { .. })
             ));
         }
         for requested in [
-            InitialisationConfig {
-                gwcg: Some(99.0),
+            MassBalance { gwcg: 99.0, ..base },
+            MassBalance {
+                gwcg: -99.0,
                 ..base
             },
-            InitialisationConfig {
-                gwcg: Some(-99.0),
-                ..base
-            },
-            InitialisationConfig {
-                zfw: Some(42500.0),
-                gw: Some(42500.0),
-                gwcg: Some(30.0),
-                ths: None,
+            MassBalance {
+                zfw: 42500.0,
+                gw: 42500.0,
+                gwcg: 30.0,
             },
         ] {
             assert!(matches!(
-                A32nxLoading::from_targets(requested),
+                A32nxLoading::prepare(requested),
                 Err(InitialisationError::UnreachableLoading { .. })
             ));
+        }
+    }
+
+    fn loading() -> A32nxLoading {
+        A32nxLoading {
+            passenger_masks: [1.0, 2.0, 3.0, 4.0],
+            cargo_kg: [5.0, 6.0, 7.0, 8.0],
+            fuel_gallons: [9.0, 10.0, 11.0, 12.0, 13.0],
+            zfw: 42946.0,
+            zfw_cg: 30.0,
+        }
+    }
+
+    const EXPECTED: [(&str, f64); 21] = [
+        ("L:A32NX_WB_PER_PAX_WEIGHT", 84.0),
+        ("L:A32NX_WB_PER_BAG_WEIGHT", 20.0),
+        ("L:A32NX_PAX_A_DESIRED", 1.0),
+        ("L:A32NX_PAX_B_DESIRED", 2.0),
+        ("L:A32NX_PAX_C_DESIRED", 3.0),
+        ("L:A32NX_PAX_D_DESIRED", 4.0),
+        ("L:A32NX_CARGO_FWD_BAGGAGE_CONTAINER_DESIRED", 5.0),
+        ("L:A32NX_CARGO_AFT_CONTAINER_DESIRED", 6.0),
+        ("L:A32NX_CARGO_AFT_BAGGAGE_DESIRED", 7.0),
+        ("L:A32NX_CARGO_AFT_BULK_LOOSE_DESIRED", 8.0),
+        ("L:A32NX_FUEL_LEFT_AUX_DESIRED", 9.0),
+        ("L:A32NX_FUEL_RIGHT_AUX_DESIRED", 10.0),
+        ("L:A32NX_FUEL_LEFT_MAIN_DESIRED", 11.0),
+        ("L:A32NX_FUEL_RIGHT_MAIN_DESIRED", 12.0),
+        ("L:A32NX_FUEL_CENTER_DESIRED", 13.0),
+        ("L:A32NX_FUEL_TOTAL_DESIRED", 55.0),
+        ("L:A32NX_FUEL_DESIRED_PERCENT", 55.0 / 6267.0 * 100.0),
+        ("L:A32NX_BOARDING_RATE", 0.0),
+        ("L:A32NX_EFB_REFUEL_RATE_SETTING", 2.0),
+        ("L:A32NX_BOARDING_STARTED_BY_USR", 1.0),
+        ("L:A32NX_REFUEL_STARTED_BY_USR", 1.0),
+    ];
+
+    #[test]
+    fn submits_all_desired_values_before_rates_and_start_requests() {
+        let mut simulator = FakeSimulator::new(Duration::ZERO);
+        let load = loading();
+        load.submit_payload(&mut simulator).unwrap();
+        assert_eq!(simulator.operations.len(), 10);
+        load.start(&mut simulator).unwrap();
+        let writes: Vec<_> = simulator
+            .operations
+            .iter()
+            .map(|op| match op {
+                Operation::Write { variable, value } => (variable.as_str(), *value),
+                _ => panic!("unexpected simulator read"),
+            })
+            .collect();
+        assert_eq!(writes, EXPECTED);
+        assert!(simulator.write_units.iter().all(|(_, unit)| unit.is_none()));
+    }
+
+    #[test]
+    fn each_write_failure_stops_submission_and_preserves_variable_context() {
+        for (index, (expected_variable, expected_value)) in EXPECTED.iter().enumerate() {
+            let mut simulator = FakeSimulator::new(Duration::ZERO);
+            simulator
+                .failures
+                .push(Failure::Write((*expected_variable).to_owned()));
+            let load = loading();
+            let error = load
+                .submit_payload(&mut simulator)
+                .and_then(|()| load.start(&mut simulator))
+                .unwrap_err();
+            match error {
+                InitialisationError::Submit(AdapterError::WriteFailed { variable, value }) => {
+                    assert_eq!(variable, *expected_variable);
+                    assert_eq!(value, *expected_value);
+                }
+                error => panic!("unexpected error: {error}"),
+            }
+            assert_eq!(simulator.operations.len(), index + 1);
+        }
+    }
+
+    #[test]
+    fn a32nx_readiness_reads_fresh_actual_values_in_native_units_without_writes() {
+        let mut simulator = FakeSimulator::new(Duration::ZERO);
+        simulator.queue_reads("L:A32NX_AIRFRAME_ZFW", [60000.0, 60100.0]);
+        simulator.queue_reads("L:A32NX_AIRFRAME_GW", [65000.0, 65100.0]);
+        simulator.queue_reads("L:A32NX_AIRFRAME_GW_CG_PERCENT_MAC", [25.0, 25.01]);
+        let mut readiness = Readiness::new(TARGETS.mass_balance);
+        for _ in 0..2 {
+            simulator.clear_operations();
+            readiness
+                .observe(&mut simulator, TARGETS.mass_balance.unwrap())
+                .unwrap();
+            assert!(readiness.is_ready());
+            assert_eq!(
+                simulator.operations,
+                [
+                    "L:A32NX_AIRFRAME_ZFW",
+                    "L:A32NX_AIRFRAME_GW",
+                    "L:A32NX_AIRFRAME_GW_CG_PERCENT_MAC",
+                ]
+                .map(|variable| Operation::Read {
+                    variable: variable.to_owned(),
+                    unit: None,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a32nx_readback_reports_each_failed_variable_and_stops_reading() {
+        let variables = [
+            "L:A32NX_AIRFRAME_ZFW",
+            "L:A32NX_AIRFRAME_GW",
+            "L:A32NX_AIRFRAME_GW_CG_PERCENT_MAC",
+        ];
+        for (failed_index, failed_variable) in variables.iter().enumerate() {
+            // None exercises an SDK read failure; non-finite values exercise
+            // the SimulatorAdapter finite-value contract used by MsfsSimulator.
+            for invalid in [
+                None,
+                Some(f64::NAN),
+                Some(f64::INFINITY),
+                Some(f64::NEG_INFINITY),
+            ] {
+                let mut simulator = FakeSimulator::new(Duration::ZERO);
+                for (variable, actual) in variables.into_iter().zip([60000.0, 65000.0, 25.0]) {
+                    let value = if variable == *failed_variable {
+                        invalid.unwrap_or(actual)
+                    } else {
+                        actual
+                    };
+                    simulator.queue_reads(variable, [value]);
+                }
+                if invalid.is_none() {
+                    simulator
+                        .failures
+                        .push(Failure::Read((*failed_variable).to_owned()));
+                }
+                let error = Readiness::new(TARGETS.mass_balance)
+                    .observe(&mut simulator, TARGETS.mass_balance.unwrap())
+                    .unwrap_err();
+                match (invalid, error) {
+                    (
+                        None,
+                        InitialisationError::Readback(AdapterError::ReadFailed { variable }),
+                    )
+                    | (
+                        Some(_),
+                        InitialisationError::Readback(AdapterError::NonFiniteRead {
+                            variable, ..
+                        }),
+                    ) => {
+                        assert_eq!(variable, *failed_variable);
+                    }
+                    unexpected => panic!("unexpected readback error: {unexpected:?}"),
+                }
+                assert_eq!(simulator.operations.len(), failed_index + 1);
+            }
         }
     }
 }
